@@ -30,6 +30,8 @@ A free alternative to the discontinued Windows 3D Viewer.
 - **Undo and redo** (Ctrl+Z / Ctrl+Y) for every change.
 - **Configurable build volume:** objects turn red when they leave the print area.
 - **Library** that works like a file explorer: browse into folders (← button, Backspace or the mouse back button), folders show a collage of the models inside, switch between **Thumbnails** and **List**, resize thumbnails with a slider or Ctrl + mouse wheel, search by name and see details (dimensions, triangles, size and date).
+- **Manage your files without leaving the app:** copy, cut, paste, rename (F2), duplicate, new folder, extract .zip and delete (goes to the Recycle Bin). Everything can be undone with **Ctrl+Z**, and duplicate names ask whether to replace, skip or keep both.
+- **Up to 4 panes side by side**, each with its own tabs: drag files from one to another to move them (Ctrl copies) or drop files straight from Windows Explorer.
 - **Export STL** and **save screenshots (PNG)**.
 - **For 3D printing: open in your slicer.** Pick your slicer in **Settings → Slicer** (OrcaSlicer, PrusaSlicer, Bambu Studio, UltiMaker Cura, SuperSlicer, Creality Print, CHITUBOX, Lychee Slicer or any other). Right-clicking a model in the library or on the plate then shows **Open in slicer**. From the plate, objects keep their current position. If you only want to view models, you can ignore this option.
 - **7 languages:** Português (Brasil), English, Español, Français, Deutsch, Italiano and 日本語. The program starts in your Windows language and can be changed in **Settings → Language**.
@@ -53,6 +55,8 @@ A free alternative to the discontinued Windows 3D Viewer.
 | Open / Import / Export | **Ctrl+O** / **Ctrl+I** / **Ctrl+E** |
 | Undo / Redo | **Ctrl+Z** / **Ctrl+Y** |
 | Remove object | **Delete** |
+
+All shortcuts, including the library ones, are in **Settings → Keyboard shortcuts** (or **F1**).
 
 ## Installation
 

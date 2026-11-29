@@ -30,6 +30,8 @@ Uma alternativa gratuita ao 3D Viewer do Windows, que foi descontinuado.
 - **Desfazer e refazer** (Ctrl+Z / Ctrl+Y) em todas as alterações.
 - **Volume de impressão configurável:** o objeto fica vermelho quando sai da área da mesa.
 - **Biblioteca** que funciona como o Explorer: entre nas pastas (botão ←, Backspace ou o botão voltar do mouse), as pastas mostram uma colagem dos modelos de dentro, alterne entre **Miniaturas** e **Lista**, ajuste o tamanho das miniaturas com a barra ou Ctrl + roda do mouse, busque por nome e veja os detalhes (dimensões, triângulos, tamanho e data).
+- **Organize seus arquivos sem sair do programa:** copiar, recortar, colar, renomear (F2), duplicar, criar pasta, extrair .zip e excluir (vai para a Lixeira). Tudo pode ser desfeito com **Ctrl+Z**, e nomes repetidos perguntam se é para substituir, pular ou manter os dois.
+- **Até 4 janelas lado a lado**, cada uma com suas abas: arraste arquivos de uma para outra para mover (com Ctrl, copia) ou traga arquivos direto do Explorer do Windows.
 - **Exportar STL** e **salvar captura de tela (PNG)**.
 - **Para quem imprime em 3D: abrir no fatiador.** Escolha o seu fatiador em **Configurações → Fatiador** (OrcaSlicer, PrusaSlicer, Bambu Studio, UltiMaker Cura, SuperSlicer, Creality Print, CHITUBOX, Lychee Slicer ou outro). Aí o botão direito num modelo da biblioteca ou na mesa ganha **Abrir no fatiador**. Da mesa, os objetos vão já na posição em que estão. Quem só quer ver os modelos pode ignorar essa opção.
 - **7 idiomas:** Português, English, Español, Français, Deutsch, Italiano e 日本語. O programa abre no idioma do Windows e pode ser trocado em **Configurações → Idioma**.
@@ -53,6 +55,8 @@ Uma alternativa gratuita ao 3D Viewer do Windows, que foi descontinuado.
 | Abrir / Importar / Exportar | **Ctrl+O** / **Ctrl+I** / **Ctrl+E** |
 | Desfazer / Refazer | **Ctrl+Z** / **Ctrl+Y** |
 | Remover objeto | **Delete** |
+
+Todos os atalhos, inclusive os da biblioteca, ficam em **Configurações → Atalhos do teclado** (ou **F1**).
 
 ## Instalação
 

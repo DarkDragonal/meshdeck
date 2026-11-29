@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-MeshDeck - versão 1.6 (antigo Visualizador STL)
+MeshDeck - versão 1.8 (antigo Visualizador STL)
 Abre modelos 3D (.stl, .3mf, .obj, .ply), mostra numa mesa de impressora e deixa
 mover, girar e redimensionar a peça arrastando os controles na própria peça.
 
@@ -679,6 +679,7 @@ def miniatura(tris, tam=160, cor=(0.31, 0.76, 0.97), yaw=-55.0, pitch=28.0):
 # ===========================================================================
 
 import json
+import errno
 import time
 import shutil
 import hashlib
@@ -689,16 +690,17 @@ OpenGL.ERROR_CHECKING = False
 from OpenGL import GL as gl
 
 from PySide6.QtCore import (Qt, QSettings, QTimer, Signal, QObject, QRunnable, QThreadPool, QSize, QLocale,
-                            QProcess, QRectF, QEvent)
+                            QProcess, QRectF, QEvent, QMimeData, QUrl, QByteArray, QFile, QPoint)
 from PySide6.QtGui import (QSurfaceFormat, QColor, QIcon, QAction, QKeySequence, QPalette, QImage,
-                           QPixmap, QPainter, QFont, QCursor, QPen)
+                           QPixmap, QPainter, QFont, QCursor, QPen, QDrag, QBrush, QShortcut)
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QToolButton, QDoubleSpinBox,
     QCheckBox, QComboBox, QGroupBox, QGridLayout, QVBoxLayout, QHBoxLayout, QScrollArea,
     QFileDialog, QMessageBox, QColorDialog, QFrame, QTabWidget, QListWidget, QListWidgetItem,
     QListView, QAbstractItemView, QLineEdit, QMenu, QDialog, QDialogButtonBox, QStackedWidget,
-    QButtonGroup, QSizePolicy, QSlider,
+    QButtonGroup, QSizePolicy, QSlider, QTabBar, QSplitter, QStyledItemDelegate, QProgressDialog,
+    QToolTip, QTreeWidget, QTreeWidgetItem,
 )
 
 AUTOR = "DarkDragonal"
@@ -707,7 +709,7 @@ LINK_KOFI = "https://ko-fi.com/darkdragonal"
 APP_NOME = "MeshDeck"   # nome do programa (não se traduz)
 # as pastas de dados e as configurações continuam com o nome antigo "VisualizadorSTL"
 # para quem atualizar não perder o cache de miniaturas nem as preferências
-VERSAO = "1.7"
+VERSAO = "1.8"
 COR_DESTAQUE = "#00ae9b"
 CORES_EIXOS = ((0.95, 0.32, 0.32), (0.36, 0.86, 0.36), (0.38, 0.58, 1.0))
 COR_HOVER = (1.0, 0.85, 0.2)
@@ -1842,13 +1844,36 @@ class Miniaturas(QObject):
         self._sinais.pronta.connect(self._chegou)
         self._pendentes = set()
 
+    def _nome_cache(self, caminho, st):
+        chave = f"{caminho}|{st.st_mtime_ns}|{st.st_size}|{self.cor_atual().name()}|{TAM_MINIATURA}|v2"
+        return os.path.join(pasta_dados("miniaturas"), hashlib.sha1(chave.encode("utf-8", "ignore")).hexdigest() + ".png")
+
     def caminho_cache(self, caminho):
         try:
             st = os.stat(caminho)
         except OSError:
             return None
-        chave = f"{caminho}|{st.st_mtime_ns}|{st.st_size}|{self.cor_atual().name()}|{TAM_MINIATURA}|v2"
-        return os.path.join(pasta_dados("miniaturas"), hashlib.sha1(chave.encode("utf-8", "ignore")).hexdigest() + ".png")
+        return self._nome_cache(caminho, st)
+
+    def levar_cache(self, antigo, novo, copiar=False):
+        """Arquivo renomeado, movido ou copiado: a miniatura vai junto (não precisa gerar de novo)."""
+        try:
+            if os.path.isdir(novo):
+                pares = [(os.path.join(antigo, os.path.relpath(c, novo)), c) for c in modelos_dentro(novo, 5000)]
+            else:
+                pares = [(antigo, novo)]
+            for a, n in pares:
+                try:
+                    st = os.stat(n)
+                except OSError:
+                    continue
+                de, para = self._nome_cache(a, st), self._nome_cache(n, st)
+                for ext in (".png", ".json"):
+                    o, d = os.path.splitext(de)[0] + ext, os.path.splitext(para)[0] + ext
+                    if os.path.isfile(o) and not os.path.exists(d):
+                        (shutil.copy2 if copiar else os.replace)(o, d)
+        except Exception as ex:   # sem miniatura no cache ela só é gerada de novo
+            _registrar_erro(f"levar cache {antigo} -> {novo}: {ex!r}")
 
     def pedir(self, caminho):
         """Devolve o PNG se já existe ("" se não dá para ler); senão manda fazer e devolve None."""
@@ -1910,6 +1935,7 @@ class Miniaturas(QObject):
 class Pastas(QObject):
     """Lista de pastas da biblioteca (salva nas configurações)."""
     mudaram = Signal()
+    arquivos_mudaram = Signal()   # algo foi copiado, movido, renomeado ou excluído
 
     def __init__(self, cfg):
         super().__init__()
@@ -2129,6 +2155,262 @@ def abrir_no_explorer(pasta):
         subprocess.Popen(["explorer", os.path.normpath(pasta)])
 
 
+# ---- operações com arquivos (biblioteca estilo Explorer) ----
+PROIBIDOS_NOME = '\\/:*?"<>|'
+RESERVADOS_WINDOWS = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+FORMATO_EFEITO = 'application/x-qt-windows-mime;value="Preferred DropEffect"'
+
+
+class Cancelado(Exception):
+    pass
+
+
+def _norm(caminho):
+    return os.path.normcase(os.path.normpath(caminho))
+
+
+def mesmo_caminho(a, b):
+    return bool(a) and bool(b) and _norm(a) == _norm(b)
+
+
+def dentro_de(caminho, pasta):
+    """True se caminho é a própria pasta ou está em algum lugar dentro dela."""
+    if not caminho or not pasta:
+        return False
+    a, p = _norm(caminho), _norm(pasta)
+    return a == p or a.startswith(p.rstrip(os.sep) + os.sep)
+
+
+def nome_do_item(caminho):
+    return os.path.basename(caminho.rstrip("\\/")) or caminho
+
+
+def nome_invalido(nome):
+    """Devolve o motivo se o nome não serve no Windows, ou "" se está tudo certo."""
+    n = nome.strip()
+    if not n or n in (".", ".."):
+        return T("Digite um nome.")
+    if any(c in n for c in PROIBIDOS_NOME):
+        return T("O nome não pode ter estes caracteres: {c}", c='\\ / : * ? " < > |')
+    if n.endswith("."):
+        return T("O nome não pode terminar com ponto.")
+    if os.path.splitext(n)[0].upper() in RESERVADOS_WINDOWS:
+        return T("Esse nome é reservado pelo Windows.")
+    return ""
+
+
+def _separar(nome, e_pasta):
+    return (nome, "") if e_pasta else os.path.splitext(nome)
+
+
+def nome_livre(pasta, nome, e_pasta=False):
+    """'gancho.stl' -> 'gancho (2).stl' (ou (3), (4)…) se já existir um com esse nome."""
+    base, ext = _separar(nome, e_pasta)
+    alvo = os.path.join(pasta, nome)
+    n = 2
+    while os.path.lexists(alvo):
+        alvo = os.path.join(pasta, f"{base} ({n}){ext}")
+        n += 1
+    return alvo
+
+
+def nome_de_copia(pasta, nome, e_pasta=False):
+    """'gancho.stl' -> 'gancho - cópia.stl' na mesma pasta."""
+    base, ext = _separar(nome, e_pasta)
+    return nome_livre(pasta, f"{base} - {T('cópia')}{ext}", e_pasta)
+
+
+def tamanho_de(caminho, limite=100000):
+    """Bytes de um arquivo ou de tudo que tem dentro de uma pasta."""
+    try:
+        if not os.path.isdir(caminho):
+            return os.path.getsize(caminho)
+    except OSError:
+        return 0
+    total = vistos = 0
+    for raiz, _dirs, nomes in os.walk(caminho):
+        for n in nomes:
+            try:
+                total += os.path.getsize(os.path.join(raiz, n))
+            except OSError:
+                pass
+            vistos += 1
+            if vistos >= limite:
+                return total
+    return total
+
+
+def _so_pastas_vazias(pasta, limite=300):
+    """True se a pasta não tem nenhum arquivo (pode ter subpastas vazias), ex.: uma "Nova pasta"."""
+    vistos = 0
+    try:
+        for _raiz, dirs, nomes in os.walk(pasta):
+            if nomes:
+                return False
+            vistos += len(dirs)
+            if vistos > limite:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def para_lixeira(caminho):
+    """
+    Manda o arquivo ou pasta pra Lixeira (nunca apaga de vez).
+    Devolve onde ele foi parar dentro da Lixeira ("" se não der pra saber) ou None se não deu certo.
+    """
+    try:
+        f = QFile(caminho)
+        if f.moveToTrash():
+            novo = f.fileName()
+            return "" if (not novo or mesmo_caminho(novo, caminho)) else os.path.normpath(novo)
+    except Exception:
+        pass
+    if sys.platform == "win32":   # plano B: a função antiga do Windows, com "permitir desfazer"
+        try:
+            from ctypes import wintypes
+
+            class SHFILEOPSTRUCTW(ctypes.Structure):
+                _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", wintypes.LPCWSTR),
+                            ("pTo", wintypes.LPCWSTR), ("fFlags", ctypes.c_uint16),
+                            ("fAnyOperationsAborted", wintypes.BOOL), ("hNameMappings", ctypes.c_void_p),
+                            ("lpszProgressTitle", wintypes.LPCWSTR)]
+            op = SHFILEOPSTRUCTW()
+            op.wFunc = 3                                  # FO_DELETE
+            op.pFrom = os.path.normpath(caminho) + "\0"   # a lista termina com dois \0
+            op.fFlags = 0x40 | 0x10 | 0x04 | 0x400        # ALLOWUNDO | NOCONFIRMATION | SILENT | NOERRORUI
+            r = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+            if r == 0 and not op.fAnyOperationsAborted and not os.path.lexists(caminho):
+                return ""
+        except Exception as ex:
+            _registrar_erro(f"lixeira {caminho}: {ex!r}")
+    return None
+
+
+def _copiar_arquivo(origem, destino, avancar):
+    try:
+        with open(origem, "rb") as fo, open(destino, "xb") as fd:
+            while True:
+                bloco = fo.read(4 << 20)
+                if not bloco:
+                    break
+                fd.write(bloco)
+                avancar(len(bloco))
+        shutil.copystat(origem, destino)
+    except BaseException:
+        try:
+            os.remove(destino)
+        except OSError:
+            pass
+        raise
+
+
+def copiar_item(origem, destino, avancar=lambda n: None):
+    """Copia um arquivo ou uma pasta inteira para destino (que ainda não existe)."""
+    if not os.path.isdir(origem):
+        _copiar_arquivo(origem, destino, avancar)
+        return
+    os.makedirs(destino)
+    try:
+        for raiz, dirs, nomes in os.walk(origem):
+            rel = os.path.relpath(raiz, origem)
+            alvo_raiz = destino if rel == "." else os.path.join(destino, rel)
+            for d in dirs:
+                os.makedirs(os.path.join(alvo_raiz, d), exist_ok=True)
+            for n in nomes:
+                _copiar_arquivo(os.path.join(raiz, n), os.path.join(alvo_raiz, n), avancar)
+        try:
+            shutil.copystat(origem, destino)
+        except OSError:
+            pass
+    except BaseException:
+        shutil.rmtree(destino, ignore_errors=True)
+        raise
+
+
+def mover_item(origem, destino, avancar=lambda n: None, tamanho=0):
+    """Move (no mesmo disco é na hora; entre discos copia e depois apaga o original)."""
+    mesmo_disco = os.path.splitdrive(_norm(origem))[0] == os.path.splitdrive(_norm(destino))[0]
+    if mesmo_disco:
+        try:
+            os.rename(origem, destino)
+            avancar(tamanho)
+            return
+        except OSError as ex:
+            if getattr(ex, "winerror", None) != 17 and ex.errno != errno.EXDEV:
+                raise
+    copiar_item(origem, destino, avancar)
+    if os.path.isdir(origem):
+        shutil.rmtree(origem)
+    else:
+        os.remove(origem)
+
+
+def area_definir(caminhos, recortar):
+    """Põe os arquivos na área de transferência do Windows (dá pra colar no Explorer também)."""
+    md = QMimeData()
+    md.setUrls([QUrl.fromLocalFile(c) for c in caminhos])
+    efeito = QByteArray(struct.pack("<I", 2 if recortar else 5))
+    md.setData(FORMATO_EFEITO, efeito)
+    md.setData("application/x-meshdeck-efeito", efeito)
+    QApplication.clipboard().setMimeData(md)
+
+
+def area_ler():
+    """(caminhos, recortado?) do que está na área de transferência."""
+    md = QApplication.clipboard().mimeData()
+    if md is None or not md.hasUrls():
+        return [], False
+    caminhos = []
+    for u in md.urls():
+        if u.isLocalFile() and u.toLocalFile():
+            c = os.path.normpath(u.toLocalFile())
+            if os.path.lexists(c):
+                caminhos.append(c)
+    efeito = 0
+    for fmt in ("application/x-meshdeck-efeito", FORMATO_EFEITO, "Preferred DropEffect"):
+        d = bytes(md.data(fmt))
+        if len(d) >= 4:
+            efeito = struct.unpack("<I", d[:4])[0]
+            break
+    return caminhos, bool(efeito & 2)
+
+
+def desfazer_passo(passo, mini):
+    """Volta um passo de uma operação (na ordem contrária em que foram feitos)."""
+    tipo = passo[0]
+    if tipo == "movido":
+        _, origem, destino = passo
+        if not os.path.lexists(destino):
+            raise OSError(T("“{n}” não está mais lá.", n=nome_do_item(destino)))
+        if os.path.lexists(origem):
+            raise OSError(T("Já existe outro “{n}” no lugar original.", n=nome_do_item(origem)))
+        os.makedirs(os.path.dirname(origem), exist_ok=True)
+        mover_item(destino, origem)
+        mini.levar_cache(destino, origem)
+    elif tipo == "copiado":
+        destino = passo[1]
+        if os.path.lexists(destino) and para_lixeira(destino) is None:
+            raise OSError(T("Não deu pra mandar “{n}” pra Lixeira.", n=nome_do_item(destino)))
+    elif tipo == "criado":
+        pasta = passo[1]
+        if os.path.isdir(pasta):
+            try:
+                os.rmdir(pasta)
+            except OSError:
+                if para_lixeira(pasta) is None:
+                    raise
+    elif tipo == "lixeira":
+        _, origem, na_lixeira = passo
+        if not na_lixeira or not os.path.lexists(na_lixeira):
+            raise OSError(T("Restaure “{n}” pela Lixeira do Windows.", n=nome_do_item(origem)))
+        if os.path.lexists(origem):
+            raise OSError(T("Já existe outro “{n}” no lugar original.", n=nome_do_item(origem)))
+        os.makedirs(os.path.dirname(origem), exist_ok=True)
+        mover_item(na_lixeira, origem)
+
+
 PAPEL_TIPO = Qt.ItemDataRole.UserRole + 1   # "modelo" ou "pasta"
 
 
@@ -2215,7 +2497,7 @@ class NavegadorPastas:
     # --- preencher a lista ---
     def _adicionar_pasta(self, pasta, nome=None):
         qtd, exemplos, _total, _subs = resumo_da_pasta(pasta, 2000)
-        if qtd == 0:
+        if qtd == 0 and not _so_pastas_vazias(pasta):   # pasta sem modelos (mas com outros arquivos): esconde
             return None
         texto = f"{nome or os.path.basename(pasta.rstrip(chr(92) + '/')) or pasta}\n{T('Modelos: {n}', n=num(qtd, 0))}"
         it = QListWidgetItem(texto)
@@ -2352,74 +2634,451 @@ class NavegadorPastas:
         self.entrar(None if destino == "*" else destino)
 
 
-class Biblioteca(QWidget, NavegadorPastas):
-    """Tela Biblioteca: pastas, grade de miniaturas (pastas e modelos) e painel de detalhes."""
-    abrir_pedido = Signal(list)
-    adicionar_pedido = Signal(list)
+class Progresso:
+    """Janelinha de progresso (só aparece se a operação demorar)."""
 
-    def __init__(self, pastas, miniaturas):
-        super().__init__()
-        self.pastas = pastas
-        self.mini = miniaturas
-        self._carregada = False
-        self._escolher = None
-        self._detalhe = None
-        self._montar()
-        cfg = self.pastas.cfg
-        self.grupo_modo.button(1 if str(cfg.value("biblioteca_modo", "miniaturas")) == "lista" else 0).setChecked(True)
-        self.sl_tam.blockSignals(True)
-        self.sl_tam.setValue(int(cfg.value("biblioteca_tamanho", 128, type=int)))
-        self.sl_tam.blockSignals(False)
-        self._aplicar_visual()
-        self._iniciar_navegacao()
-        self._ligar_atalhos_voltar()
-        self.mini.pronta.connect(self._miniatura_pronta)
-        self.mini.cache_limpo.connect(self._cache_limpo)
-        self.pastas.mudaram.connect(self._pastas_mudaram)
-        self._preencher_pastas()
+    def __init__(self, parent, titulo, total, qtd):
+        self.total = max(1, total)
+        self.feito = 0
+        self._t = 0.0
+        self.dlg = None
+        if total > 30 * 1024 * 1024 or qtd > 30:
+            self.dlg = QProgressDialog(titulo, T("Cancelar"), 0, 1000, parent)
+            self.dlg.setWindowTitle(nome_app())
+            self.dlg.setWindowModality(Qt.WindowModality.WindowModal)
+            self.dlg.setMinimumDuration(400)
+            self.dlg.setAutoClose(False)
+            self.dlg.setAutoReset(False)
+            self.dlg.setValue(0)
 
-    # ---- tela ----
-    def _montar(self):
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(12, 12, 12, 12)
-        lay.setSpacing(12)
+    def texto(self, t):
+        if self.dlg:
+            self.dlg.setLabelText(t)
+            QApplication.processEvents()
 
-        esq = QFrame()
-        esq.setObjectName("cartao")
-        esq.setFixedWidth(240)
-        v = QVBoxLayout(esq)
-        v.setContentsMargins(12, 10, 12, 12)
-        titulo = QLabel(T("Pastas"))
-        titulo.setObjectName("titulo")
-        v.addWidget(titulo)
-        self.lista_pastas = QListWidget()
-        self.lista_pastas.currentRowChanged.connect(self._raiz_mudou)
-        v.addWidget(self.lista_pastas, 1)
+    def __call__(self, n):
+        self.feito += n
+        if self.dlg is None:
+            return
+        agora = time.monotonic()
+        if agora - self._t > 0.05:
+            self._t = agora
+            self.dlg.setValue(min(999, int(1000 * self.feito / self.total)))
+            QApplication.processEvents()
+        if self.dlg.wasCanceled():
+            raise Cancelado()
+
+    def fechar(self):
+        if self.dlg:
+            self.dlg.close()
+            self.dlg.deleteLater()
+            self.dlg = None
+
+
+def _descricao_arquivo(caminho):
+    try:
+        st = os.stat(caminho)
+    except OSError:
+        return ""
+    if os.path.isdir(caminho):
+        return T("Pasta · modificada em {d}", d=data_hora(st.st_mtime))
+    return f"{num(st.st_size / (1024 * 1024), 2)} MB · {data_hora(st.st_mtime)}"
+
+
+class DialogoConflito(QDialog):
+    """Já existe um item com o mesmo nome: substituir, manter os dois ou pular."""
+
+    def __init__(self, parent, origem, alvo, restantes):
+        super().__init__(parent)
+        self.setWindowTitle(T("Arquivo com o mesmo nome"))
+        self.escolha = None
+        v = QVBoxLayout(self)
+        v.setSpacing(10)
+        t = QLabel(T("Já existe “{n}” na pasta “{p}”.", n=nome_do_item(alvo), p=nome_do_item(os.path.dirname(alvo))))
+        t.setObjectName("nome")
+        t.setWordWrap(True)
+        v.addWidget(t)
+        info = QLabel(f"<b>{T('O que está chegando')}:</b> {_descricao_arquivo(origem)}<br>"
+                      f"<b>{T('O que já está lá')}:</b> {_descricao_arquivo(alvo)}")
+        info.setTextFormat(Qt.TextFormat.RichText)
+        info.setObjectName("fraco")
+        v.addWidget(info)
+        base, ext = _separar(nome_do_item(alvo), os.path.isdir(alvo))
+        botoes = (("substituir", T("Substituir"), T("O que já está lá vai pra Lixeira")),
+                  ("dois", T("Manter os dois"), T("O novo fica como “{n}”", n=f"{base} (2){ext}")),
+                  ("pular", T("Pular"), T("Não mexe nesse item")))
+        for chave, texto, dica in botoes:
+            b = QPushButton(f"{texto}   ·   {dica}")
+            b.setStyleSheet("text-align: left; padding: 8px 12px;")
+            if chave == "dois":
+                b.setObjectName("principal")
+                b.setDefault(True)
+            b.clicked.connect(lambda _=False, k=chave: self._escolher(k))
+            v.addWidget(b)
+        self.cb_todos = QCheckBox(T("Fazer o mesmo nos próximos {n} itens repetidos", n=restantes))
+        self.cb_todos.setVisible(restantes > 0)
+        v.addWidget(self.cb_todos)
+        b = QPushButton(T("Cancelar tudo"))
+        b.clicked.connect(self.reject)
+        v.addWidget(b, 0, Qt.AlignmentFlag.AlignRight)
+        self.setMinimumWidth(460)
+
+    @property
+    def para_todos(self):
+        return self.cb_todos.isVisible() and self.cb_todos.isChecked()
+
+    def _escolher(self, k):
+        self.escolha = k
+        self.accept()
+
+
+class DialogoEscolherPasta(QDialog):
+    """Lista das pastas da biblioteca (com subpastas) pra escolher o destino."""
+
+    def __init__(self, parent, raizes, qtd):
+        super().__init__(parent)
+        self.setWindowTitle(T("Mover ou copiar para…"))
+        self.resultado = None
+        self.resize(440, 520)
+        v = QVBoxLayout(self)
+        t = QLabel(T("Para onde vão os {n} itens?", n=qtd) if qtd > 1 else T("Para onde vai o item?"))
+        t.setObjectName("nome")
+        v.addWidget(t)
+        self.arvore = QTreeWidget()
+        self.arvore.setHeaderHidden(True)
+        self.arvore.itemExpanded.connect(self._expandiu)
+        self.arvore.itemDoubleClicked.connect(lambda *_: self._ok(True))
+        for r in raizes:
+            it = QTreeWidgetItem([nome_do_item(r)])
+            it.setData(0, Qt.ItemDataRole.UserRole, r)
+            it.setToolTip(0, r)
+            self._talvez_filhos(it, r)
+            self.arvore.addTopLevelItem(it)
+        if self.arvore.topLevelItemCount():
+            self.arvore.setCurrentItem(self.arvore.topLevelItem(0))
+        v.addWidget(self.arvore, 1)
         linha = QHBoxLayout()
-        b = QPushButton(T("Adicionar pasta…"))
-        b.setObjectName("principal")
-        b.clicked.connect(self.adicionar_pasta)
+        b = QPushButton(T("Outra pasta…"))
+        b.clicked.connect(self._outra)
         linha.addWidget(b)
-        b = QPushButton(T("Remover"))
-        b.setToolTip(T("Remove a pasta da biblioteca (os arquivos não são apagados)"))
-        b.clicked.connect(self.remover_pasta)
+        linha.addStretch(1)
+        b = QPushButton(T("Cancelar"))
+        b.clicked.connect(self.reject)
+        linha.addWidget(b)
+        b = QPushButton(T("Copiar para cá"))
+        b.clicked.connect(lambda: self._ok(False))
+        linha.addWidget(b)
+        b = QPushButton(T("Mover para cá"))
+        b.setObjectName("principal")
+        b.setDefault(True)
+        b.clicked.connect(lambda: self._ok(True))
         linha.addWidget(b)
         v.addLayout(linha)
-        linha_cache = QFrame()
-        linha_cache.setObjectName("divisoria")
-        v.addWidget(linha_cache)
-        self.lb_cache = QLabel("")
-        self.lb_cache.setObjectName("fraco")
-        self.lb_cache.setWordWrap(True)
-        v.addWidget(self.lb_cache)
-        b = QPushButton(T("Limpar cache de miniaturas"))
-        b.setToolTip(T("Apaga as miniaturas salvas. Elas são geradas de novo quando necessário."))
-        b.clicked.connect(self.limpar_cache)
-        v.addWidget(b)
-        lay.addWidget(esq)
 
-        meio = QVBoxLayout()
-        meio.setSpacing(8)
+    @staticmethod
+    def _talvez_filhos(it, pasta):
+        subs, _ = conteudo_da_pasta(pasta)
+        if subs:
+            it.addChild(QTreeWidgetItem(["…"]))   # marcador; as subpastas de verdade vêm ao abrir
+
+    def _expandiu(self, it):
+        if it.childCount() == 1 and it.child(0).data(0, Qt.ItemDataRole.UserRole) is None:
+            it.takeChild(0)
+            subs, _ = conteudo_da_pasta(it.data(0, Qt.ItemDataRole.UserRole))
+            for s in subs:
+                f = QTreeWidgetItem([nome_do_item(s)])
+                f.setData(0, Qt.ItemDataRole.UserRole, s)
+                self._talvez_filhos(f, s)
+                it.addChild(f)
+
+    def _outra(self):
+        pasta = QFileDialog.getExistingDirectory(self, T("Escolher pasta de destino"))
+        if pasta:
+            caixa = QMessageBox(QMessageBox.Icon.Question, nome_app(),
+                                T("O que fazer com os itens em “{p}”?", p=os.path.normpath(pasta)), parent=self)
+            b_mover = caixa.addButton(T("Mover para cá"), QMessageBox.ButtonRole.AcceptRole)
+            b_copiar = caixa.addButton(T("Copiar para cá"), QMessageBox.ButtonRole.AcceptRole)
+            caixa.addButton(T("Cancelar"), QMessageBox.ButtonRole.RejectRole)
+            caixa.exec()
+            if caixa.clickedButton() in (b_mover, b_copiar):
+                self.resultado = (os.path.normpath(pasta), caixa.clickedButton() is b_mover)
+                self.accept()
+
+    def _ok(self, mover):
+        it = self.arvore.currentItem()
+        pasta = it.data(0, Qt.ItemDataRole.UserRole) if it else None
+        if pasta:
+            self.resultado = (pasta, mover)
+            self.accept()
+
+
+class Aviso(QFrame):
+    """Aviso no rodapé da biblioteca ("3 itens movidos…  [Desfazer]")."""
+
+    def __init__(self, ao_desfazer):
+        super().__init__()
+        self.setObjectName("aviso")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 6, 6, 6)
+        self.lb = QLabel("")
+        self.lb.setWordWrap(True)
+        lay.addWidget(self.lb, 1)
+        self.b_desfazer = QPushButton(T("Desfazer"))
+        self.b_desfazer.setObjectName("principal")
+        self.b_desfazer.clicked.connect(ao_desfazer)
+        lay.addWidget(self.b_desfazer)
+        b = QToolButton()
+        b.setText("✕")
+        b.setObjectName("fechar_aviso")
+        b.clicked.connect(self.hide)
+        lay.addWidget(b)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.hide)
+        self.hide()
+
+    def mostrar(self, texto, desfazer=False, segundos=8):
+        self.lb.setText(texto)
+        self.b_desfazer.setVisible(desfazer)
+        self.show()
+        self._timer.start(segundos * 1000)
+
+
+class DelegadoNome(QStyledItemDelegate):
+    """Renomear direto na miniatura (F2): a caixinha aparece no lugar do nome."""
+    renomear = Signal(str, str)
+
+    def createEditor(self, parent, option, index):
+        ed = QLineEdit(parent)
+        ed.setObjectName("editor_nome")
+        if self.parent().viewMode() == QListView.ViewMode.IconMode:
+            ed.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        return ed
+
+    def setEditorData(self, ed, index):
+        caminho = index.data(Qt.ItemDataRole.UserRole) or ""
+        nome = nome_do_item(caminho)
+        ed.setText(nome)
+        fim = len(os.path.splitext(nome)[0]) if index.data(PAPEL_TIPO) == "modelo" else len(nome)
+
+        def selecionar():   # como no Windows: só o nome, sem a extensão
+            try:
+                ed.setSelection(0, fim)
+            except RuntimeError:
+                pass
+        QTimer.singleShot(0, selecionar)
+
+    def setModelData(self, ed, model, index):
+        self.renomear.emit(index.data(Qt.ItemDataRole.UserRole) or "", ed.text())
+
+    def updateEditorGeometry(self, ed, option, index):
+        r = option.rect
+        view = self.parent()
+        h = max(ed.sizeHint().height(), 24)
+        if view.viewMode() == QListView.ViewMode.IconMode:
+            y = min(r.y() + view.iconSize().height() + 8, r.bottom() - h)
+            ed.setGeometry(r.x() - 4, y, r.width() + 8, h)
+        else:
+            x = r.x() + view.iconSize().width() + 8
+            ed.setGeometry(x, r.y() + (r.height() - h) // 2, max(140, r.right() - x), h)
+
+
+class GradeArquivos(QListWidget):
+    """A grade de miniaturas de uma janela: arrastar pra fora, pra outra janela, e receber do Explorer."""
+
+    def __init__(self, painel):
+        super().__init__()
+        self.painel = painel
+        self._destaque = None
+        self.setObjectName("grade")
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.setDropIndicatorShown(False)
+
+    # --- arrastar daqui ---
+    def mimeTypes(self):
+        return ["text/uri-list"]
+
+    def mimeData(self, itens):
+        md = QMimeData()
+        md.setUrls([QUrl.fromLocalFile(i.data(Qt.ItemDataRole.UserRole)) for i in itens
+                    if i.data(Qt.ItemDataRole.UserRole)])
+        return md
+
+    def supportedDropActions(self):
+        return Qt.DropAction.CopyAction | Qt.DropAction.MoveAction
+
+    def startDrag(self, acoes):
+        itens = [i for i in self.selectedItems() if i.flags() & Qt.ItemFlag.ItemIsDragEnabled]
+        if not itens:
+            return
+        drag = QDrag(self)
+        drag.setMimeData(self.mimeData(itens))
+        pm = itens[0].icon().pixmap(72, 72)
+        if len(itens) > 1 and not pm.isNull():
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(COR_DESTAQUE))
+            p.drawEllipse(QRectF(pm.width() - 30, 0, 30, 22))
+            p.setPen(QColor("white"))
+            f = QFont()
+            f.setBold(True)
+            p.setFont(f)
+            p.drawText(QRectF(pm.width() - 30, 0, 30, 22), Qt.AlignmentFlag.AlignCenter, str(len(itens)))
+            p.end()
+        if not pm.isNull():
+            drag.setPixmap(pm)
+        drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction, Qt.DropAction.MoveAction)
+
+    # --- soltar aqui ---
+    @staticmethod
+    def _caminhos(e):
+        md = e.mimeData()
+        if md is None or not md.hasUrls():
+            return []
+        return [os.path.normpath(u.toLocalFile()) for u in md.urls() if u.isLocalFile() and u.toLocalFile()]
+
+    def _alvo(self, e):
+        it = self.itemAt(e.position().toPoint())
+        if it is not None and it.data(PAPEL_TIPO) == "pasta":
+            return it.data(Qt.ItemDataRole.UserRole), it
+        return self.painel.pasta_destino(), None
+
+    @staticmethod
+    def _mover(e):
+        if isinstance(e.source(), GradeArquivos):          # de dentro do MeshDeck: move (Ctrl copia)
+            return not (e.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        return bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)   # do Explorer: copia (Shift move)
+
+    @staticmethod
+    def _pode(caminhos, pasta, mover):
+        if not pasta or not caminhos:
+            return False
+        for c in caminhos:
+            if mesmo_caminho(c, pasta) or (os.path.isdir(c) and dentro_de(pasta, c)):
+                return False
+        if mover and all(mesmo_caminho(os.path.dirname(c), pasta) for c in caminhos):
+            return False
+        return True
+
+    def _destacar(self, it):
+        if self._destaque is it:
+            return
+        if self._destaque is not None:
+            try:
+                self._destaque.setBackground(QBrush())
+            except RuntimeError:
+                pass
+        self._destaque = it
+        if it is not None:
+            it.setBackground(QColor(0, 174, 155, 90))
+
+    def dragEnterEvent(self, e):
+        if self._caminhos(e):
+            e.setDropAction(Qt.DropAction.MoveAction if self._mover(e) else Qt.DropAction.CopyAction)
+            e.accept()
+        else:
+            e.ignore()
+
+    def dragMoveEvent(self, e):
+        caminhos = self._caminhos(e)
+        pasta, it = self._alvo(e)
+        mover = self._mover(e)
+        if not self._pode(caminhos, pasta, mover):
+            self._destacar(None)
+            QToolTip.hideText()
+            e.ignore()
+            return
+        self._destacar(it)
+        e.setDropAction(Qt.DropAction.MoveAction if mover else Qt.DropAction.CopyAction)
+        e.accept()
+        texto = (T("Mover para “{p}”", p=nome_do_item(pasta)) if mover
+                 else T("Copiar para “{p}”", p=nome_do_item(pasta)))
+        QToolTip.showText(self.viewport().mapToGlobal(e.position().toPoint()) + QPoint(18, 18), texto, self)
+
+    def dragLeaveEvent(self, e):
+        self._destacar(None)
+        QToolTip.hideText()
+        super().dragLeaveEvent(e)
+
+    def dropEvent(self, e):
+        caminhos = self._caminhos(e)
+        pasta, _it = self._alvo(e)
+        mover = self._mover(e)
+        self._destacar(None)
+        QToolTip.hideText()
+        if not self._pode(caminhos, pasta, mover):
+            e.ignore()
+            return
+        # avisa quem arrastou que foi "cópia": assim nem o Explorer nem a lista apagam nada por conta própria
+        e.setDropAction(Qt.DropAction.CopyAction)
+        e.accept()
+        bib = self.painel.bib
+        QTimer.singleShot(50, lambda: bib.transferir(caminhos, pasta, mover))
+
+
+NUMEROS_PAINEL = "①②③④"
+
+
+class PainelArquivos(QFrame, NavegadorPastas):
+    """Uma janela da biblioteca: abas, caminho, busca e a grade de miniaturas."""
+    abrir_pedido = Signal(list)
+    adicionar_pedido = Signal(list)
+    ativado = Signal(object)
+    local_mudou = Signal()
+    selecao_mudou = Signal()
+
+    def __init__(self, bib, numero):
+        super().__init__()
+        self.bib = bib
+        self.pastas = bib.pastas
+        self.mini = bib.mini
+        self.numero = numero
+        self._raiz = None
+        self._ultimo = None          # último lugar mostrado (pra manter a rolagem)
+        self._estados = {}           # id da aba -> {"raiz", "atual"}
+        self._proximo_id = 0
+        self.setObjectName("painel")
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(6, 4, 6, 6)
+        v.setSpacing(6)
+
+        # abas
+        linha = QHBoxLayout()
+        linha.setSpacing(4)
+        self.lb_numero = QLabel("")
+        self.lb_numero.setObjectName("numero_painel")
+        linha.addWidget(self.lb_numero)
+        self.abas = QTabBar()
+        self.abas.setObjectName("abas_painel")
+        self.abas.setTabsClosable(True)
+        self.abas.setMovable(True)
+        self.abas.setExpanding(False)
+        self.abas.setDocumentMode(True)
+        self.abas.setDrawBase(False)
+        self.abas.setElideMode(Qt.TextElideMode.ElideRight)
+        self.abas.setUsesScrollButtons(True)
+        self.abas.currentChanged.connect(self._aba_mudou)
+        self.abas.tabCloseRequested.connect(self.fechar_aba)
+        self.abas.tabBarDoubleClicked.connect(lambda _i: self.bib.maximizar(self))
+        self.abas.tabMoved.connect(lambda *_: self.bib.salvar_estado_depois())
+        linha.addWidget(self.abas, 1)
+        b = QToolButton()
+        b.setText("+")
+        b.setObjectName("mais_aba")
+        b.setToolTip(T("Nova aba (Ctrl+T)"))
+        b.clicked.connect(lambda: self.nova_aba())
+        linha.addWidget(b)
+        v.addLayout(linha)
+
+        # caminho e busca
         linha = QHBoxLayout()
         self.b_voltar = QToolButton()
         self.b_voltar.setText("←")
@@ -2431,25 +3090,42 @@ class Biblioteca(QWidget, NavegadorPastas):
         self.lb_caminho.setTextFormat(Qt.TextFormat.RichText)
         self.lb_caminho.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse)
         self.lb_caminho.linkActivated.connect(self._caminho_clicado)
-        self.lb_caminho.setMinimumWidth(80)
+        self.lb_caminho.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         linha.addWidget(self.lb_caminho, 1)
         self.busca = QLineEdit()
         self.busca.setPlaceholderText(T("Buscar por nome…"))
         self.busca.setClearButtonEnabled(True)
-        self.busca.setFixedWidth(260)
+        self.busca.setMinimumWidth(90)
+        self.busca.setMaximumWidth(240)
         self.busca.textChanged.connect(self._busca_mudou)
         linha.addWidget(self.busca)
+        v.addLayout(linha)
+
+        # grade
+        self.pilha = QStackedWidget()
+        vazio = QLabel(T("Nenhuma pasta na biblioteca.\nUse “Adicionar pasta…” para começar."))
+        vazio.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        vazio.setWordWrap(True)
+        vazio.setStyleSheet("color: #8a8f96; font-size: 15px;")
+        self.pilha.addWidget(vazio)
+        self.lista = GradeArquivos(self)
+        self.delegado = DelegadoNome(self.lista)
+        self.delegado.renomear.connect(lambda c, n: QTimer.singleShot(0, lambda: self.bib.renomear(c, n)))
+        self.lista.setItemDelegate(self.delegado)
+        self.lista.itemDoubleClicked.connect(self._duplo_clique)
+        self.lista.itemSelectionChanged.connect(lambda: self.selecao_mudou.emit())
+        self.lista.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.lista.customContextMenuRequested.connect(self._menu)
+        self.pilha.addWidget(self.lista)
+        v.addWidget(self.pilha, 1)
+
+        # rodapé: quantidade, modo e tamanho
+        linha = QHBoxLayout()
+        linha.setSpacing(0)
         self.lb_qtd = QLabel("")
         self.lb_qtd.setObjectName("fraco")
         linha.addWidget(self.lb_qtd)
-        b = QPushButton(T("Atualizar"))
-        b.clicked.connect(self.carregar)
-        linha.addWidget(b)
-        meio.addLayout(linha)
-
-        # modo de exibição e tamanho (como no Explorer)
-        linha = QHBoxLayout()
-        linha.setSpacing(0)
+        linha.addStretch(1)
         self.grupo_modo = QButtonGroup(self)
         for i, (texto, dica) in enumerate(((T("Miniaturas"), T("Mostrar como miniaturas")),
                                            (T("Lista"), T("Mostrar como lista")))):
@@ -2460,48 +3136,454 @@ class Biblioteca(QWidget, NavegadorPastas):
             b.setObjectName("segmento_esq" if i == 0 else "segmento_dir")
             self.grupo_modo.addButton(b, i)
             linha.addWidget(b)
+        self.grupo_modo.button(0).setChecked(True)
         self.grupo_modo.idClicked.connect(lambda _i: self._aplicar_visual())
-        linha.addSpacing(16)
-        pequeno = QLabel("▫")
-        pequeno.setObjectName("fraco")
-        linha.addWidget(pequeno)
-        linha.addSpacing(6)
+        linha.addSpacing(10)
         self.sl_tam = QSlider(Qt.Orientation.Horizontal)
         self.sl_tam.setRange(48, 256)
         self.sl_tam.setSingleStep(16)
         self.sl_tam.setPageStep(32)
-        self.sl_tam.setFixedWidth(170)
-        self.sl_tam.setToolTip(T("Tamanho das miniaturas (Ctrl + roda do mouse)"))
+        self.sl_tam.setValue(128)
+        self.sl_tam.setFixedWidth(110)
         self.sl_tam.valueChanged.connect(lambda _v: self._aplicar_visual())
         linha.addWidget(self.sl_tam)
-        linha.addSpacing(6)
-        grande = QLabel("◻")
-        grande.setObjectName("fraco")
-        grande.setStyleSheet("font-size: 17px;")
-        linha.addWidget(grande)
-        linha.addStretch(1)
-        meio.addLayout(linha)
+        v.addLayout(linha)
 
-        self.pilha = QStackedWidget()
-        vazio = QLabel(T("Nenhuma pasta na biblioteca.\nUse “Adicionar pasta…” para começar."))
-        vazio.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        vazio.setStyleSheet("color: #8a8f96; font-size: 16px;")
-        self.pilha.addWidget(vazio)
-        self.lista = QListWidget()
-        self.lista.setObjectName("grade")
-        self.lista.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.lista.itemDoubleClicked.connect(self._duplo_clique)
-        self.lista.currentItemChanged.connect(lambda it, _ant: self._mostrar_detalhes(it))
-        self.lista.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.lista.customContextMenuRequested.connect(self._menu)
-        self.pilha.addWidget(self.lista)
-        meio.addWidget(self.pilha, 1)
-        dica = QLabel(T("Duplo clique: abrir   ·   Botão direito: mais opções"))
+        self._iniciar_navegacao()
+        self._ligar_atalhos_voltar()
+        for w in (self.busca, self.abas):
+            w.installEventFilter(self)
+        self.mini.pronta.connect(self._miniatura_chegou)
+        self._aplicar_visual(salvar=False)
+
+    # ---- visual ----
+    def _aplicar_visual(self, salvar=True):
+        tam = self.sl_tam.value()
+        lista = self.grupo_modo.checkedId() == 1
+        self.lista.setViewMode(QListView.ViewMode.ListMode if lista else QListView.ViewMode.IconMode)
+        self.lista.setMovement(QListView.Movement.Static)
+        self.lista.setResizeMode(QListView.ResizeMode.Adjust)
+        self.lista.setUniformItemSizes(True)
+        if lista:
+            icone = max(24, tam // 3)
+            self.lista.setWrapping(False)
+            self.lista.setWordWrap(False)
+            self.lista.setGridSize(QSize())
+            self.lista.setSpacing(1)
+            self.lista.setIconSize(QSize(icone, icone))
+        else:
+            self.lista.setWrapping(True)
+            self.lista.setWordWrap(True)
+            self.lista.setSpacing(0)
+            self.lista.setIconSize(QSize(tam, tam))
+            self.lista.setGridSize(QSize(max(tam + 30, 110), tam + (68 if tam >= 80 else 60)))
+        self.sl_tam.setToolTip(T("Tamanho das miniaturas (Ctrl + roda do mouse)") + f"  ·  {tam} px")
+        if salvar:
+            self.bib.salvar_estado_depois()
+
+    def definir_ativo(self, sim, borda):
+        self.setProperty("ativo", bool(sim and borda))
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def definir_numero(self, total):
+        self.lb_numero.setText(NUMEROS_PAINEL[self.numero])
+        self.lb_numero.setVisible(total > 1)
+
+    def eventFilter(self, obj, ev):
+        tipo = ev.type()
+        if tipo in (QEvent.Type.MouseButtonPress, QEvent.Type.FocusIn):
+            self.ativado.emit(self)
+        if (tipo == QEvent.Type.Wheel and obj is self.lista.viewport()
+                and ev.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            self.sl_tam.setValue(self.sl_tam.value() + (16 if ev.angleDelta().y() > 0 else -16))
+            return True
+        if (tipo == QEvent.Type.KeyPress and obj is self.lista and ev.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and self.lista.state() != QAbstractItemView.State.EditingState):
+            it = self.lista.currentItem()
+            if it is not None:
+                self._duplo_clique(it)
+                return True
+        return self._filtro_voltar(obj, ev) or super().eventFilter(obj, ev)
+
+    # ---- abas ----
+    def raiz_escolhida(self):
+        return self._raiz
+
+    def nova_aba(self, raiz=False, atual=None, ativar=True):
+        if raiz is False:   # sem pedido: abre no mesmo lugar da aba atual
+            raiz, atual = self._raiz, self.atual
+        ident = self._proximo_id
+        self._proximo_id += 1
+        self._estados[ident] = {"raiz": raiz, "atual": atual if atual else raiz}
+        self.abas.blockSignals(True)
+        i = self.abas.addTab("")
+        self.abas.setTabData(i, ident)
+        self.abas.blockSignals(False)
+        self._titulo_aba(i)
+        if ativar or self.abas.count() == 1:
+            if self.abas.currentIndex() == i:
+                self._aba_mudou(i)
+            else:
+                self.abas.setCurrentIndex(i)
+        self.bib.salvar_estado_depois()
+
+    def fechar_aba(self, i):
+        if self.abas.count() <= 1 or i < 0:
+            return
+        ident = self.abas.tabData(i)
+        self.abas.removeTab(i)
+        self._estados.pop(ident, None)
+        self.bib.salvar_estado_depois()
+
+    def fechar_aba_atual(self):
+        self.fechar_aba(self.abas.currentIndex())
+
+    def _estado_aba(self, i):
+        return self._estados.get(self.abas.tabData(i))
+
+    def _aba_mudou(self, i):
+        est = self._estado_aba(i) if i >= 0 else None
+        if est is None:
+            return
+        self._raiz, self.atual = est["raiz"], est["atual"]
+        self.busca.blockSignals(True)
+        self.busca.clear()
+        self.busca.blockSignals(False)
+        self.carregar()
+        self.bib.salvar_estado_depois()
+
+    def _sincronizar_aba(self):
+        i = self.abas.currentIndex()
+        est = self._estado_aba(i) if i >= 0 else None
+        if est is not None:
+            est["raiz"], est["atual"] = self._raiz, self.atual
+            self._titulo_aba(i)
+
+    def _titulo_aba(self, i):
+        est = self._estado_aba(i)
+        a = est["atual"] if est else None
+        self.abas.setTabText(i, nome_do_item(a) if a else T("Todas as pastas"))
+        self.abas.setTabToolTip(i, a or "")
+
+    def ir_para(self, raiz, nova_aba=False):
+        if nova_aba:
+            self.nova_aba(raiz, raiz)
+            return
+        self._raiz = raiz
+        self.entrar(raiz)
+        self.bib.salvar_estado_depois()
+
+    def caminho_mudou(self, antigo, novo):
+        """Uma pasta aberta numa aba foi renomeada ou movida: a aba acompanha."""
+        mudou_atual = False
+        for i in range(self.abas.count()):
+            est = self._estado_aba(i)
+            if est and est["atual"] and dentro_de(est["atual"], antigo):
+                rel = os.path.relpath(est["atual"], antigo)
+                est["atual"] = novo if rel == "." else os.path.join(novo, rel)
+                self._titulo_aba(i)
+                if i == self.abas.currentIndex():
+                    mudou_atual = True
+        if mudou_atual:
+            self.atual = self._estado_aba(self.abas.currentIndex())["atual"]
+
+    def raizes_mudaram(self):
+        """Uma pasta saiu da biblioteca: as abas que estavam nela voltam pro começo."""
+        for i in range(self.abas.count()):
+            est = self._estado_aba(i)
+            if est and est["raiz"] is not None and est["raiz"] not in self.pastas.lista:
+                est["raiz"], est["atual"] = None, None
+                self._titulo_aba(i)
+        est = self._estado_aba(self.abas.currentIndex())
+        if est:
+            self._raiz, self.atual = est["raiz"], est["atual"]
+        if self.atual and not self.raiz_de(self.atual):
+            self._raiz, self.atual = None, None
+
+    def estado(self):
+        abas = [dict(self._estado_aba(i)) for i in range(self.abas.count()) if self._estado_aba(i)]
+        return {"abas": abas, "aba": self.abas.currentIndex(),
+                "modo": "lista" if self.grupo_modo.checkedId() == 1 else "miniaturas", "tam": self.sl_tam.value()}
+
+    def restaurar(self, est, padrao):
+        est = est if isinstance(est, dict) else {}
+        self.grupo_modo.button(1 if est.get("modo") == "lista" else 0).setChecked(True)
+        self.sl_tam.blockSignals(True)
+        try:
+            self.sl_tam.setValue(int(est.get("tam", 128)))
+        except (TypeError, ValueError):
+            pass
+        self.sl_tam.blockSignals(False)
+        self._aplicar_visual(salvar=False)
+        for a in est.get("abas") or []:
+            if not isinstance(a, dict):
+                continue
+            raiz = a.get("raiz") if a.get("raiz") in self.pastas.lista else None
+            atual = a.get("atual") if isinstance(a.get("atual"), str) else None
+            if atual and (not os.path.isdir(atual) or not self.raiz_de(atual) or
+                          (raiz and not dentro_de(atual, raiz))):
+                atual = raiz
+            self.nova_aba(raiz, atual, ativar=False)
+        if self.abas.count() == 0:
+            self.nova_aba(padrao, padrao)
+        i = est.get("aba", 0)
+        if isinstance(i, int) and 0 <= i < self.abas.count():
+            self.abas.setCurrentIndex(i)
+
+    # ---- carregar ----
+    def carregar(self, selecionar=None):
+        if not self.bib.carregada:
+            self._sincronizar_aba()
+            return
+        lugar = (self.atual, self.busca.text())
+        rolagem = self.lista.verticalScrollBar().value() if lugar == self._ultimo else 0
+        if not self.pastas.lista:
+            self.lista.clear()
+            self.itens, self.pastas_itens = {}, {}
+            self.pilha.setCurrentIndex(0)
+            self.lb_qtd.setText("")
+            self.lb_caminho.setText("")
+            self.b_voltar.setEnabled(False)
+        else:
+            self.pilha.setCurrentIndex(1)
+            n = self._preencher()
+            self._marcar_itens()
+            self._atualizar_botao_voltar()
+            self.lb_caminho.setText(self._caminho_html())
+            extra = " " + T("(limite de {n})", n=num(self.MAX_ARQUIVOS, 0)) if n >= self.MAX_ARQUIVOS else ""
+            self.lb_qtd.setText(T("Modelos: {n}", n=num(n, 0)) + extra if (self._em_busca or n) else "")
+        self._sincronizar_aba()
+        self._ultimo = (self.atual, self.busca.text())
+        if selecionar:
+            self.selecionar(selecionar)
+        elif rolagem:
+            barra = self.lista.verticalScrollBar()
+            QTimer.singleShot(0, lambda: barra.setValue(rolagem))
+        self.local_mudou.emit()
+        self.selecao_mudou.emit()
+
+    def _marcar_itens(self):
+        """Pastas cadastradas não podem ser arrastadas nem renomeadas; o resto pode."""
+        for i in range(self.lista.count()):
+            it = self.lista.item(i)
+            f = it.flags() | Qt.ItemFlag.ItemIsEditable | Qt.ItemFlag.ItemIsDragEnabled
+            if self.bib.e_raiz(it.data(Qt.ItemDataRole.UserRole)):
+                f &= ~(Qt.ItemFlag.ItemIsEditable | Qt.ItemFlag.ItemIsDragEnabled)
+            it.setFlags(f)
+
+    def _item_de(self, caminho):
+        alvo = _norm(caminho)
+        for i in range(self.lista.count()):
+            it = self.lista.item(i)
+            c = it.data(Qt.ItemDataRole.UserRole)
+            if c and _norm(c) == alvo:
+                return it
+        return None
+
+    def selecionar(self, caminhos):
+        itens = [it for it in (self._item_de(c) for c in caminhos) if it is not None]
+        if not itens:
+            return
+        self.lista.clearSelection()
+        self.lista.setCurrentItem(itens[0])
+        for it in itens:
+            it.setSelected(True)
+        self.lista.scrollToItem(itens[0])
+
+    def editar(self, caminho):
+        it = self._item_de(caminho)
+        if it is not None and it.flags() & Qt.ItemFlag.ItemIsEditable:
+            self.lista.setFocus()
+            self.selecionar([caminho])
+            self.lista.editItem(it)
+
+    def selecionados(self):
+        return [i.data(Qt.ItemDataRole.UserRole) for i in self.lista.selectedItems() if i.data(Qt.ItemDataRole.UserRole)]
+
+    def pasta_destino(self):
+        """A pasta aberta (onde caem "Colar", "Nova pasta" e o que se solta no vazio)."""
+        if self.atual and not self._em_busca and os.path.isdir(self.atual):
+            return self.atual
+        return None
+
+    def _menu(self, pos):
+        self.ativado.emit(self)
+        it = self.lista.itemAt(pos)
+        if it is None:
+            self.lista.clearSelection()
+            self.bib.menu_vazio(self)
+            return
+        if not it.isSelected():
+            self.lista.clearSelection()
+            self.lista.setCurrentItem(it)
+            it.setSelected(True)
+        self.bib.menu_itens(self, self.selecionados())
+
+
+def _icone_layout(n):
+    """Desenhinho dos botões 1, 2, 3 e 4 janelas."""
+    w, h = 26, 18
+    pm = QPixmap(w, h)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(QPen(QColor("#e6e6e6"), 1.4))
+    p.setBrush(QColor(255, 255, 255, 40))
+    partes = {1: [(0, 0, 1, 1)], 2: [(0, 0, .5, 1), (.5, 0, .5, 1)],
+              3: [(0, 0, .5, 1), (.5, 0, .5, .5), (.5, .5, .5, .5)],
+              4: [(0, 0, .5, .5), (.5, 0, .5, .5), (0, .5, .5, .5), (.5, .5, .5, .5)]}[n]
+    for x, y, lw, lh in partes:
+        p.drawRoundedRect(QRectF(1 + x * (w - 2) + 1, 1 + y * (h - 2) + 1, lw * (w - 2) - 2, lh * (h - 2) - 2), 2, 2)
+    p.end()
+    return QIcon(pm)
+
+
+class Biblioteca(QWidget):
+    """
+    Tela Biblioteca, estilo Explorer: pastas cadastradas à esquerda, de 1 a 4 janelas com abas no meio
+    (copiar, mover, renomear, excluir, arrastar entre elas) e os detalhes do que está selecionado à direita.
+    """
+    abrir_pedido = Signal(list)
+    adicionar_pedido = Signal(list)
+    MAX_PAINEIS = 4
+    MAX_DESFAZER = 30
+
+    def __init__(self, pastas, miniaturas):
+        super().__init__()
+        self.pastas = pastas
+        self.mini = miniaturas
+        self.carregada = False
+        self.paineis = []
+        self.ativo = None
+        self.n = 1
+        self._maximizado = None
+        self._divisoria = None
+        self._detalhe = None
+        self._detalhe_exemplos = set()
+        self._escolher = None
+        self.historico = []
+        self._timer_salvar = QTimer(self)
+        self._timer_salvar.setSingleShot(True)
+        self._timer_salvar.setInterval(600)
+        self._timer_salvar.timeout.connect(self.salvar_estado)
+        self._timer_detalhes = QTimer(self)
+        self._timer_detalhes.setSingleShot(True)
+        self._timer_detalhes.setInterval(120)
+        self._timer_detalhes.timeout.connect(self._mostrar_detalhes)
+        self._montar()
+        self._restaurar_estado()
+        self.mini.pronta.connect(self._miniatura_pronta)
+        self.mini.cache_limpo.connect(self._cache_limpo)
+        self.pastas.mudaram.connect(self._pastas_mudaram)
+        QApplication.clipboard().dataChanged.connect(self._atualizar_botoes)
+        self._preencher_pastas()
+        self._atalhos()
+
+    # ================= montagem =================
+    def _montar(self):
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(12)
+
+        # --- pastas cadastradas ---
+        esq = QFrame()
+        esq.setObjectName("cartao")
+        esq.setFixedWidth(240)
+        v = QVBoxLayout(esq)
+        v.setContentsMargins(12, 10, 12, 12)
+        titulo = QLabel(T("Pastas"))
+        titulo.setObjectName("titulo")
+        v.addWidget(titulo)
+        self.lista_pastas = QListWidget()
+        self.lista_pastas.itemClicked.connect(lambda it: self._clique_pasta(it))
+        self.lista_pastas.viewport().installEventFilter(self)
+        v.addWidget(self.lista_pastas, 1)
+        self.lb_dica_pastas = QLabel(T("Clique: abre na janela ativa\nCtrl + clique: abre na próxima"))
+        self.lb_dica_pastas.setObjectName("fraco")
+        self.lb_dica_pastas.setWordWrap(True)
+        v.addWidget(self.lb_dica_pastas)
+        linha = QHBoxLayout()
+        b = QPushButton(T("Adicionar pasta…"))
+        b.setObjectName("principal")
+        b.clicked.connect(self.adicionar_pasta)
+        linha.addWidget(b)
+        b = QPushButton(T("Remover"))
+        b.setToolTip(T("Remove a pasta da biblioteca (os arquivos não são apagados)"))
+        b.clicked.connect(self.remover_pasta)
+        linha.addWidget(b)
+        v.addLayout(linha)
+        divisoria = QFrame()
+        divisoria.setObjectName("divisoria")
+        v.addWidget(divisoria)
+        self.lb_cache = QLabel("")
+        self.lb_cache.setObjectName("fraco")
+        self.lb_cache.setWordWrap(True)
+        v.addWidget(self.lb_cache)
+        b = QPushButton(T("Limpar cache de miniaturas"))
+        b.setToolTip(T("Apaga as miniaturas salvas. Elas são geradas de novo quando necessário."))
+        b.clicked.connect(self.limpar_cache)
+        v.addWidget(b)
+        lay.addWidget(esq)
+
+        # --- meio: barra de ferramentas, janelas e aviso ---
+        meio = QVBoxLayout()
+        meio.setSpacing(8)
+        barra = QHBoxLayout()
+        barra.setSpacing(0)
+        self.grupo_janelas = QButtonGroup(self)
+        dicas = (T("Uma janela"), T("Duas janelas lado a lado"), T("Três janelas (uma grande e duas menores)"),
+                 T("Quatro janelas em grade"))
+        for n in range(1, 5):
+            b = QToolButton()
+            b.setIcon(_icone_layout(n))
+            b.setIconSize(QSize(26, 18))
+            b.setToolTip(dicas[n - 1])
+            b.setCheckable(True)
+            b.setObjectName("segmento_esq" if n == 1 else "segmento_dir" if n == 4 else "segmento_meio")
+            self.grupo_janelas.addButton(b, n)
+            barra.addWidget(b)
+        self.grupo_janelas.idClicked.connect(self.definir_janelas)
+        barra.addSpacing(14)
+        self.botoes = {}
+        for chave, texto, dica, funcao in (
+                ("nova", T("Nova pasta"), "Ctrl+Shift+N", self.nova_pasta),
+                ("recortar", T("Recortar"), "Ctrl+X", self.recortar),
+                ("copiar", T("Copiar"), "Ctrl+C", self.copiar),
+                ("colar", T("Colar"), "Ctrl+V", self.colar),
+                ("renomear", T("Renomear"), "F2", self.renomear_selecionado),
+                ("excluir", T("Excluir"), "Del", self.excluir),
+                ("desfazer", T("Desfazer"), "Ctrl+Z", self.desfazer)):
+            b = QToolButton()
+            b.setText(texto)
+            b.setObjectName("ferramenta")
+            b.setToolTip(f"{texto}  ({dica})")
+            b.clicked.connect(lambda _=False, f=funcao: f())
+            self.botoes[chave] = b
+            barra.addWidget(b)
+            barra.addSpacing(4)
+        barra.addStretch(1)
+        b = QToolButton()
+        b.setText(T("Atualizar"))
+        b.setObjectName("ferramenta")
+        b.setToolTip(f"{T('Atualizar')}  (F5)")
+        b.clicked.connect(self.atualizar)
+        barra.addWidget(b)
+        meio.addLayout(barra)
+
+        self.area = QWidget()
+        self.area_lay = QVBoxLayout(self.area)
+        self.area_lay.setContentsMargins(0, 0, 0, 0)
+        meio.addWidget(self.area, 1)
+        self.aviso = Aviso(self.desfazer)
+        meio.addWidget(self.aviso)
+        dica = QLabel(T("Duplo clique: abrir   ·   Botão direito: mais opções   ·   Arraste pra mover (Ctrl copia)   ·   "
+                        "F6: próxima janela"))
         dica.setObjectName("fraco")
         meio.addWidget(dica)
         lay.addLayout(meio, 1)
 
-        # painel de detalhes
+        # --- detalhes ---
         det = QFrame()
         det.setObjectName("cartao")
         det.setFixedWidth(280)
@@ -2538,81 +3620,223 @@ class Biblioteca(QWidget, NavegadorPastas):
         v.addWidget(self.det_b2)
         self.det_b3 = QPushButton("")
         self.det_b3.clicked.connect(lambda: self._acao_detalhe(3))
-        self.det_b3.setVisible(sys.platform == "win32")
         v.addWidget(self.det_b3)
         lay.addWidget(det)
-        self._mostrar_detalhes(None)
+        self._mostrar_detalhes()
+
+    def _atalhos(self):
+        for tecla, funcao in (("Ctrl+C", self.copiar), ("Ctrl+X", self.recortar), ("Ctrl+V", self.colar),
+                              ("F2", self.renomear_selecionado), ("Ctrl+Shift+N", self.nova_pasta),
+                              ("Ctrl+D", self.duplicar), ("F5", self.atualizar), ("F6", self.proxima_janela),
+                              ("Ctrl+T", lambda: self.ativo.nova_aba()),
+                              ("Ctrl+W", lambda: self.ativo.fechar_aba_atual())):
+            s = QShortcut(QKeySequence(tecla), self)
+            s.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            s.activated.connect(funcao)
 
     def eventFilter(self, obj, ev):
-        # Ctrl + roda do mouse muda o tamanho, como no Explorer
-        if ev.type() == QEvent.Type.Wheel and ev.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            passo = 16 if ev.angleDelta().y() > 0 else -16
-            self.sl_tam.setValue(self.sl_tam.value() + passo)
+        # botão do meio numa pasta cadastrada = abrir na próxima janela
+        if (obj is self.lista_pastas.viewport() and ev.type() == QEvent.Type.MouseButtonRelease
+                and ev.button() == Qt.MouseButton.MiddleButton):
+            it = self.lista_pastas.itemAt(ev.position().toPoint())
+            if it is not None:
+                self._clique_pasta(it, outra=True)
             return True
-        return self._filtro_voltar(obj, ev) or super().eventFilter(obj, ev)
+        return super().eventFilter(obj, ev)
 
-    def _aplicar_visual(self):
-        tam = self.sl_tam.value()
-        lista = self.grupo_modo.checkedId() == 1
-        self.lista.setViewMode(QListView.ViewMode.ListMode if lista else QListView.ViewMode.IconMode)
-        self.lista.setMovement(QListView.Movement.Static)
-        self.lista.setResizeMode(QListView.ResizeMode.Adjust)
-        self.lista.setUniformItemSizes(True)
-        if lista:
-            icone = max(24, tam // 3)
-            self.lista.setWrapping(False)
-            self.lista.setWordWrap(False)
-            self.lista.setGridSize(QSize())
-            self.lista.setSpacing(1)
-            self.lista.setIconSize(QSize(icone, icone))
+    # ================= janelas (1 a 4) =================
+    def _padrao(self):
+        return self.pastas.lista[0] if len(self.pastas.lista) == 1 else None
+
+    def _novo_painel(self):
+        p = PainelArquivos(self, len(self.paineis))
+        p.abrir_pedido.connect(lambda c: self.abrir_pedido.emit(c))
+        p.adicionar_pedido.connect(lambda c: self.adicionar_pedido.emit(c))
+        p.ativado.connect(self.ativar)
+        p.local_mudou.connect(self._atualizar_marcas)
+        p.selecao_mudou.connect(lambda q=p: self._selecao_mudou(q))
+        p.hide()
+        self.paineis.append(p)
+        return p
+
+    def visiveis(self):
+        return self.paineis[:self.n]
+
+    def definir_janelas(self, n, salvar=True):
+        n = max(1, min(self.MAX_PAINEIS, int(n)))
+        while len(self.paineis) < n:
+            p = self._novo_painel()
+            base = self.ativo or (self.paineis[0] if self.paineis[:-1] else None)
+            if base is not None and base is not p:
+                p.nova_aba(base._raiz, base.atual)
+            else:
+                p.nova_aba(self._padrao(), self._padrao())
+        self.n = n
+        self._maximizado = None
+        for p in self.paineis:
+            p.hide()
+            p.setParent(self)
+        if self._divisoria is not None:
+            self._divisoria.setParent(None)
+            self._divisoria.deleteLater()
+        vis = self.visiveis()
+
+        def divisoria(orient, filhos):
+            s = QSplitter(orient)
+            s.setChildrenCollapsible(False)
+            s.setHandleWidth(8)
+            for f in filhos:
+                s.addWidget(f)
+            s.setSizes([1000] * len(filhos))
+            return s
+
+        H, V = Qt.Orientation.Horizontal, Qt.Orientation.Vertical
+        if n == 1:
+            raiz = divisoria(H, vis)
+        elif n == 2:
+            raiz = divisoria(H, vis)
+        elif n == 3:
+            raiz = divisoria(H, [vis[0], divisoria(V, vis[1:])])
         else:
-            self.lista.setWrapping(True)
-            self.lista.setWordWrap(True)
-            self.lista.setSpacing(0)
-            self.lista.setIconSize(QSize(tam, tam))
-            self.lista.setGridSize(QSize(max(tam + 30, 110), tam + (68 if tam >= 80 else 60)))
-        self.sl_tam.setToolTip(T("Tamanho das miniaturas (Ctrl + roda do mouse)") + f"  ·  {tam} px")
-        self.pastas.cfg.setValue("biblioteca_modo", "lista" if lista else "miniaturas")
-        self.pastas.cfg.setValue("biblioteca_tamanho", tam)
+            raiz = divisoria(H, [divisoria(V, [vis[0], vis[2]]), divisoria(V, [vis[1], vis[3]])])
+        self._divisoria = raiz
+        self.area_lay.addWidget(raiz)
+        for p in vis:
+            p.show()
+            p.definir_numero(n)
+            if self.carregada and p._ultimo is None:
+                p.carregar()
+        for p in self.paineis[n:]:
+            p.hide()
+        self.grupo_janelas.button(n).setChecked(True)
+        self.lb_dica_pastas.setVisible(n > 1)
+        alvo = self.ativo if self.ativo in vis else vis[0]
+        self.ativo = None
+        self.ativar(alvo)
+        self._atualizar_marcas()
+        if salvar:
+            self.salvar_estado_depois()
 
-    # ---- pastas da biblioteca (lista da esquerda) ----
-    def raiz_escolhida(self):
-        it = self.lista_pastas.currentItem()
-        return it.data(Qt.ItemDataRole.UserRole) if it else None
+    def ativar(self, painel):
+        if painel is self.ativo or painel not in self.visiveis():
+            return
+        self.ativo = painel
+        for p in self.paineis:
+            p.definir_ativo(p is painel, self.n > 1)
+        self._atualizar_marcas()
+        self._selecao_mudou(painel)
+
+    def proxima_janela(self):
+        vis = [p for p in self.visiveis() if p.isVisible()]
+        if len(vis) < 2:
+            return
+        p = vis[(vis.index(self.ativo) + 1) % len(vis)] if self.ativo in vis else vis[0]
+        self.ativar(p)
+        p.lista.setFocus()
+
+    def maximizar(self, painel):
+        """Dois cliques na aba: a janela ocupa tudo; mais dois cliques e volta pra grade."""
+        if self.n == 1:
+            return
+        if self._maximizado is painel:
+            self._maximizado = None
+            for p in self.visiveis():
+                p.show()
+        else:
+            self._maximizado = painel
+            for p in self.visiveis():
+                p.setVisible(p is painel)
+        self.ativar(painel)
+
+    # ---- guardar e voltar como estava ----
+    def salvar_estado_depois(self):
+        self._timer_salvar.start()
+
+    def salvar_estado(self):
+        try:
+            estado = {"n": self.n, "paineis": [p.estado() for p in self.paineis]}
+            self.pastas.cfg.setValue("biblioteca_janelas", json.dumps(estado))
+        except Exception as ex:
+            _registrar_erro(f"salvar janelas da biblioteca: {ex!r}")
+
+    def _restaurar_estado(self):
+        cfg = self.pastas.cfg
+        try:
+            estado = json.loads(str(cfg.value("biblioteca_janelas", "") or "{}"))
+        except (ValueError, TypeError):
+            estado = {}
+        if not isinstance(estado, dict):
+            estado = {}
+        paineis = estado.get("paineis") if isinstance(estado.get("paineis"), list) else []
+        if not paineis:   # vindo da versão antiga: aproveita o modo e o tamanho que já estavam escolhidos
+            paineis = [{"modo": str(cfg.value("biblioteca_modo", "miniaturas")),
+                        "tam": int(cfg.value("biblioteca_tamanho", 128, type=int))}]
+        for est in paineis[:self.MAX_PAINEIS]:
+            self._novo_painel().restaurar(est, self._padrao())
+        try:
+            n = int(estado.get("n", 1))
+        except (TypeError, ValueError):
+            n = 1
+        self.definir_janelas(n, salvar=False)
+
+    # ================= pastas cadastradas =================
+    def e_raiz(self, caminho):
+        return bool(caminho) and any(mesmo_caminho(caminho, r) for r in self.pastas.lista)
 
     def _preencher_pastas(self):
-        manter = self._escolher or self.raiz_escolhida()
-        self._escolher = None
-        self.lista_pastas.blockSignals(True)
         self.lista_pastas.clear()
         if len(self.pastas.lista) > 1:
             it = QListWidgetItem(T("Todas as pastas"))
             it.setData(Qt.ItemDataRole.UserRole, None)
             self.lista_pastas.addItem(it)
-        linha = 0
         for p in self.pastas.lista:
-            it = QListWidgetItem(os.path.basename(p.rstrip("\\/")) or p)
+            it = QListWidgetItem(nome_do_item(p))
             it.setToolTip(p)
             it.setData(Qt.ItemDataRole.UserRole, p)
             self.lista_pastas.addItem(it)
-            if p == manter:
-                linha = self.lista_pastas.count() - 1
-        if self.lista_pastas.count():
-            self.lista_pastas.setCurrentRow(linha)
-        self.lista_pastas.blockSignals(False)
-        self.atual = self.raiz_escolhida()
+        self._atualizar_marcas()
 
-    def _raiz_mudou(self, _linha):
-        self.atual = self.raiz_escolhida()
-        self.busca.blockSignals(True)
-        self.busca.clear()
-        self.busca.blockSignals(False)
-        self.carregar()
+    def _atualizar_marcas(self):
+        """O número ao lado da pasta mostra em qual janela ela está aberta; a da janela ativa fica marcada."""
+        vis = self.visiveis()
+        raiz_ativa = self.ativo.raiz_de(self.ativo.atual) if (self.ativo and self.ativo.atual) else None
+        for linha in range(self.lista_pastas.count()):
+            it = self.lista_pastas.item(linha)
+            raiz = it.data(Qt.ItemDataRole.UserRole)
+            nome = nome_do_item(raiz) if raiz else T("Todas as pastas")
+            nums = [i for i, p in enumerate(vis)
+                    if (raiz is None and p.atual is None) or (raiz and p.atual and dentro_de(p.atual, raiz))]
+            it.setText(nome + ("   " + " ".join(NUMEROS_PAINEL[i] for i in nums) if self.n > 1 and nums else ""))
+            if self.ativo and ((raiz is None and self.ativo.atual is None) or (raiz and raiz == raiz_ativa)):
+                self.lista_pastas.setCurrentRow(linha)
+
+    def _clique_pasta(self, it, outra=False):
+        if self.ativo is None:
+            return
+        raiz = it.data(Qt.ItemDataRole.UserRole)
+        outra = outra or bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier)
+        if not outra:
+            self.ativo.ir_para(raiz)
+            return
+        if self.n == 1:   # só uma janela: abre numa aba nova
+            self.ativo.ir_para(raiz, nova_aba=True)
+            return
+        vis = self.visiveis()
+        alvo = vis[(vis.index(self.ativo) + 1) % self.n] if self.ativo in vis else vis[0]
+        if self._maximizado is not None:
+            self.maximizar(self._maximizado)
+        alvo.ir_para(raiz)
+        self.ativar(alvo)
 
     def _pastas_mudaram(self):
         self._preencher_pastas()
-        if self._carregada:
-            self.carregar()
+        for p in self.paineis:
+            p.raizes_mudaram()
+            if p._ultimo is not None or p in self.visiveis():
+                p.carregar()
+        if self._escolher and self.ativo:
+            self.ativo.ir_para(self._escolher)
+        self._escolher = None
 
     def adicionar_pasta(self):
         pasta = QFileDialog.getExistingDirectory(self, T("Adicionar pasta à biblioteca"))
@@ -2621,44 +3845,42 @@ class Biblioteca(QWidget, NavegadorPastas):
             self.pastas.adicionar(pasta)
 
     def remover_pasta(self):
-        p = self.raiz_escolhida()
+        it = self.lista_pastas.currentItem()
+        p = it.data(Qt.ItemDataRole.UserRole) if it else None
         if p:
             self.pastas.remover(p)
 
-    # ---- carregar ----
+    # ================= carregar =================
     def mostrar(self):
-        if not self._carregada:
-            self._carregada = True
-            self.carregar()
+        if not self.carregada:
+            self.carregada = True
+            for p in self.visiveis():
+                p.carregar()
         self._mostrar_cache()
+        self._atualizar_botoes()
+        if self.ativo:
+            self.ativo.lista.setFocus()
 
-    def carregar(self):
-        self._mostrar_detalhes(None)
-        if not self.pastas.lista:
-            self.lista.clear()
-            self.pilha.setCurrentIndex(0)
-            self.lb_qtd.setText("")
-            self.lb_caminho.setText("")
-            self.b_voltar.setEnabled(False)
-            return
-        self.pilha.setCurrentIndex(1)
-        n = self._preencher()
-        self._atualizar_botao_voltar()
-        self.lb_caminho.setText(self._caminho_html())
-        extra = " " + T("(limite de {n})", n=num(self.MAX_ARQUIVOS, 0)) if n >= self.MAX_ARQUIVOS else ""
-        if self._em_busca or n:
-            self.lb_qtd.setText(T("Modelos: {n}", n=num(n, 0)) + extra)
-        else:
-            self.lb_qtd.setText("")
+    def atualizar(self):
+        for p in self.visiveis():
+            p.carregar()
+
+    def _depois_de_mudar(self, selecionar=None):
+        """Depois de mexer nos arquivos: recarrega as janelas e marca o que acabou de chegar."""
+        selecionar = selecionar or []
+        for p in self.paineis:
+            if p._ultimo is None and p not in self.visiveis():
+                continue
+            aqui = [c for c in selecionar if p.atual and mesmo_caminho(os.path.dirname(c), p.atual)]
+            p.carregar(selecionar=aqui or None)
+        self.pastas.arquivos_mudaram.emit()
+        self._atualizar_botoes()
 
     def _miniatura_pronta(self, caminho, png):
-        self._miniatura_chegou(caminho, png)
         if self.isVisible() and not self.mini._pendentes:
             self._mostrar_cache()
-        if self._detalhe and (caminho == self._detalhe[1] or
-                              (self._detalhe[0] == "pasta" and self._detalhe[1] in self.pastas_itens
-                               and caminho in self.pastas_itens[self._detalhe[1]][1])):
-            self._mostrar_detalhes(self.lista.currentItem())
+        if caminho in self._detalhe_exemplos:
+            self._timer_detalhes.start()
 
     # ---- cache ----
     def _mostrar_cache(self):
@@ -2685,65 +3907,592 @@ class Biblioteca(QWidget, NavegadorPastas):
             QApplication.restoreOverrideCursor()
 
     def _cache_limpo(self):
-        if self._carregada:
-            self.carregar()
+        if self.carregada:
+            self.atualizar()
         self._mostrar_cache()
 
-    # ---- detalhes ----
+    # ================= botões e menus =================
+    def _mexiveis(self, caminhos):
+        return [c for c in caminhos if not self.e_raiz(c)]
+
+    def _tem_area(self):
+        return bool(area_ler()[0])
+
+    def _atualizar_botoes(self):
+        p = self.ativo
+        if p is None:
+            return
+        sel = p.selecionados()
+        mexe = self._mexiveis(sel)
+        self.botoes["nova"].setEnabled(p.pasta_destino() is not None)
+        self.botoes["recortar"].setEnabled(bool(mexe))
+        self.botoes["copiar"].setEnabled(bool(sel))
+        self.botoes["colar"].setEnabled(p.pasta_destino() is not None and self._tem_area())
+        self.botoes["renomear"].setEnabled(len(sel) == 1 and bool(mexe))
+        self.botoes["excluir"].setEnabled(bool(mexe))
+        self.botoes["desfazer"].setEnabled(bool(self.historico))
+        self.botoes["desfazer"].setToolTip(
+            f"{T('Desfazer')}: {self.historico[-1][0]}  (Ctrl+Z)" if self.historico else f"{T('Desfazer')}  (Ctrl+Z)")
+
+    def menu_itens(self, painel, caminhos):
+        if not caminhos:
+            return
+        menu = QMenu(self)
+        acoes = {}
+
+        def add(chave, texto, atalho=None, ativo=True):
+            a = menu.addAction(texto)
+            if atalho:
+                a.setShortcut(QKeySequence(atalho))
+                a.setShortcutVisibleInContextMenu(True)
+            a.setEnabled(ativo)
+            acoes[a] = chave
+
+        pastas = [c for c in caminhos if os.path.isdir(c)]
+        modelos = [c for c in caminhos if not os.path.isdir(c)]
+        so_um = len(caminhos) == 1
+        mexe = self._mexiveis(caminhos)
+        if so_um and pastas:
+            add("entrar", T("Entrar na pasta"))
+            add("aba", T("Abrir em nova aba"))
+            if self.n > 1:
+                add("outra", T("Abrir na próxima janela"))
+            menu.addSeparator()
+            add("abrir_todos", T("Abrir todos juntos"))
+            add("add_todos", T("Adicionar todos à mesa"))
+        elif not pastas:
+            add("abrir", T("Abrir") if so_um else T("Abrir {n} modelos juntos", n=len(modelos)))
+            add("add", T("Adicionar à mesa"))
+            if sys.platform == "win32" and all(c.lower().endswith(FORMATOS_FATIADOR) for c in modelos):
+                add("fatiador", T("Abrir no fatiador ({f})", f=ler_fatiador()[0]))
+        else:
+            add("abrir_todos", T("Abrir todos juntos"))
+            add("add_todos", T("Adicionar todos à mesa"))
+        if so_um and modelos and modelos[0].lower().endswith(".zip"):
+            add("extrair", T("Extrair aqui"))
+        menu.addSeparator()
+        add("recortar", T("Recortar"), "Ctrl+X", bool(mexe))
+        add("copiar", T("Copiar"), "Ctrl+C")
+        if so_um and pastas:
+            add("colar_em", T("Colar dentro desta pasta"), ativo=self._tem_area())
+        elif painel.pasta_destino():
+            add("colar", T("Colar"), "Ctrl+V", self._tem_area())
+        add("duplicar", T("Duplicar"), "Ctrl+D", bool(mexe))
+        add("mover_para", T("Mover ou copiar para…"))
+        add("renomear", T("Renomear"), "F2", so_um and bool(mexe))
+        add("excluir", T("Excluir"), "Del", bool(mexe))
+        if so_um and sys.platform == "win32":
+            menu.addSeparator()
+            add("explorer", T("Mostrar no Explorer") if pastas else T("Mostrar na pasta"))
+        if modelos and not pastas and EXTRAS_MENU_ARQUIVOS:
+            menu.addSeparator()
+            _aplicar_extras(EXTRAS_MENU_ARQUIVOS, menu, list(modelos))
+        chave = acoes.get(menu.exec(QCursor.pos()))
+        if not chave:
+            return
+        if chave == "entrar":
+            painel.entrar(pastas[0])
+        elif chave == "aba":
+            painel.nova_aba(painel._raiz, pastas[0])
+        elif chave == "outra":
+            vis = self.visiveis()
+            alvo = vis[(vis.index(painel) + 1) % self.n]
+            alvo._raiz = painel.raiz_de(pastas[0])
+            alvo.entrar(pastas[0])
+            self.ativar(alvo)
+        elif chave in ("abrir", "add"):
+            (self.abrir_pedido if chave == "abrir" else self.adicionar_pedido).emit(modelos)
+        elif chave in ("abrir_todos", "add_todos"):
+            todos = self._modelos_de(caminhos)
+            if todos and _confirmar_muitos(self, len(todos)):
+                (self.abrir_pedido if chave == "abrir_todos" else self.adicionar_pedido).emit(todos)
+        elif chave == "fatiador":
+            abrir_no_fatiador(self, modelos)
+        elif chave == "extrair":
+            self.extrair(modelos[0])
+        elif chave == "recortar":
+            self.recortar()
+        elif chave == "copiar":
+            self.copiar()
+        elif chave == "colar":
+            self.colar()
+        elif chave == "colar_em":
+            caminhos_area, mover = area_ler()
+            self.transferir(caminhos_area, pastas[0], mover, limpar_area=mover)
+        elif chave == "duplicar":
+            self.duplicar()
+        elif chave == "mover_para":
+            self.mover_para(caminhos)
+        elif chave == "renomear":
+            painel.editar(caminhos[0])
+        elif chave == "excluir":
+            self.excluir()
+        elif chave == "explorer":
+            (abrir_no_explorer if pastas else mostrar_na_pasta)(caminhos[0])
+
+    def menu_vazio(self, painel):
+        menu = QMenu(self)
+        destino = painel.pasta_destino()
+        a_nova = menu.addAction(T("Nova pasta"))
+        a_nova.setEnabled(destino is not None)
+        a_colar = menu.addAction(T("Colar"))
+        a_colar.setEnabled(destino is not None and self._tem_area())
+        menu.addSeparator()
+        a_atualizar = menu.addAction(T("Atualizar"))
+        a_explorer = None
+        if destino and sys.platform == "win32":
+            a_explorer = menu.addAction(T("Mostrar no Explorer"))
+        escolha = menu.exec(QCursor.pos())
+        if escolha is a_nova:
+            self.nova_pasta()
+        elif escolha is a_colar:
+            self.colar()
+        elif escolha is a_atualizar:
+            painel.carregar()
+        elif a_explorer is not None and escolha is a_explorer:
+            abrir_no_explorer(destino)
+
+    @staticmethod
+    def _modelos_de(caminhos):
+        todos = []
+        for c in caminhos:
+            if os.path.isdir(c):
+                todos.extend(modelos_dentro(c))
+            elif _e_modelo(c):
+                todos.append(c)
+        return list(dict.fromkeys(todos))
+
+    # ================= operações =================
+    def _registrar(self, descricao, passos):
+        if passos:
+            self.historico.append((descricao, passos))
+            del self.historico[:-self.MAX_DESFAZER]
+            self.aviso.mostrar(descricao, desfazer=True)
+        self._atualizar_botoes()
+
+    def _erros(self, erros):
+        if erros:
+            mostrar = erros[:12] + ([T("…e mais {n}", n=len(erros) - 12)] if len(erros) > 12 else [])
+            QMessageBox.warning(self, nome_app(), T("Alguns itens não deram certo:") + "\n\n" + "\n".join(mostrar))
+
+    def _texto_feito(self, chave, feitos, destino=None):
+        if len(feitos) == 1:
+            textos = {"movido": T("“{a}” movido para “{p}”"), "copiado": T("“{a}” copiado para “{p}”"),
+                      "duplicado": T("Cópia criada: “{a}”"), "lixeira": T("“{a}” foi para a Lixeira")}
+        else:
+            textos = {"movido": T("{n} itens movidos para “{p}”"), "copiado": T("{n} itens copiados para “{p}”"),
+                      "duplicado": T("{n} cópias criadas"), "lixeira": T("{n} itens foram para a Lixeira")}
+        return textos[chave].format(a=nome_do_item(feitos[0]), n=num(len(feitos), 0),
+                                    p=nome_do_item(destino) if destino else "")
+
+    def copiar(self):
+        if self.ativo and self.ativo.selecionados():
+            sel = self.ativo.selecionados()
+            area_definir(sel, False)
+            self.aviso.mostrar(T("{n} itens copiados. Use Colar (Ctrl+V) na pasta de destino.", n=len(sel))
+                               if len(sel) > 1 else T("“{a}” copiado. Use Colar (Ctrl+V) na pasta de destino.",
+                                                      a=nome_do_item(sel[0])), segundos=5)
+
+    def recortar(self):
+        sel = self._mexiveis(self.ativo.selecionados()) if self.ativo else []
+        if sel:
+            area_definir(sel, True)
+            self.aviso.mostrar(T("{n} itens recortados. Use Colar (Ctrl+V) na pasta de destino.", n=len(sel))
+                               if len(sel) > 1 else T("“{a}” recortado. Use Colar (Ctrl+V) na pasta de destino.",
+                                                      a=nome_do_item(sel[0])), segundos=5)
+
+    def colar(self):
+        destino = self.ativo.pasta_destino() if self.ativo else None
+        if not destino:
+            self.aviso.mostrar(T("Abra uma pasta pra colar dentro dela."), segundos=4)
+            return
+        caminhos, mover = area_ler()
+        if caminhos:
+            self.transferir(caminhos, destino, mover, limpar_area=mover)
+
+    def transferir(self, caminhos, destino, mover, limpar_area=False):
+        """Copia ou move os itens pra pasta destino, perguntando o que fazer com nomes repetidos."""
+        if not destino or not os.path.isdir(destino):
+            return
+        caminhos = [c for c in dict.fromkeys(os.path.normpath(c) for c in caminhos) if os.path.lexists(c)]
+        erros, plano = [], []
+        for c in caminhos:
+            nome = nome_do_item(c)
+            e_pasta = os.path.isdir(c)
+            if mover and self.e_raiz(c):
+                erros.append(T("“{n}” é uma pasta da biblioteca e não pode ser movida.", n=nome))
+                continue
+            if e_pasta and dentro_de(destino, c):
+                erros.append(T("Não dá pra colocar “{n}” dentro dela mesma.", n=nome))
+                continue
+            if mesmo_caminho(os.path.dirname(c), destino):
+                if not mover:   # copiar pra mesma pasta = "gancho - cópia.stl"
+                    plano.append((c, nome_de_copia(destino, nome, e_pasta), False))
+                continue
+            alvo = os.path.join(destino, nome)
+            plano.append((c, alvo, os.path.lexists(alvo)))
+        resolvido, para_todos = [], None
+        restantes = sum(1 for p in plano if p[2])
+        for c, alvo, conflito in plano:
+            if not conflito:
+                resolvido.append((c, alvo, False))
+                continue
+            restantes -= 1
+            escolha = para_todos
+            if escolha is None:
+                dlg = DialogoConflito(self, c, alvo, restantes)
+                if not dlg.exec():
+                    self._erros(erros)
+                    return
+                escolha = dlg.escolha
+                if dlg.para_todos:
+                    para_todos = escolha
+            if escolha == "pular":
+                continue
+            if escolha == "dois":
+                resolvido.append((c, nome_livre(destino, nome_do_item(alvo), os.path.isdir(c)), False))
+            else:
+                resolvido.append((c, alvo, True))
+        feitos = self._executar(resolvido, mover, erros) if resolvido else []
+        if feitos:
+            self._registrar(self._texto_feito("movido" if mover else "copiado", feitos, destino), self._ultimos_passos)
+            if limpar_area and mover:
+                QApplication.clipboard().clear()
+        self._depois_de_mudar(selecionar=feitos)
+        self._erros(erros)
+
+    def _executar(self, resolvido, mover, erros):
+        """Faz as cópias ou mudanças de lugar; devolve o que deu certo (os passos ficam em _ultimos_passos)."""
+        self._ultimos_passos = passos = []
+        feitos = []
+        precisa_contar = [c for c, alvo, _s in resolvido
+                          if not mover or os.path.splitdrive(_norm(c))[0] != os.path.splitdrive(_norm(alvo))[0]]
+        total = sum(tamanho_de(c) for c in precisa_contar)
+        prog = Progresso(self, T("Movendo…") if mover else T("Copiando…"), total, len(resolvido))
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            for c, alvo, substituir in resolvido:
+                prog.texto(nome_do_item(c))
+                try:
+                    if substituir:
+                        if mesmo_caminho(c, alvo):
+                            continue
+                        na_lixeira = para_lixeira(alvo)
+                        if na_lixeira is None:
+                            raise OSError(T("não deu pra mandar o antigo pra Lixeira"))
+                        passos.append(("lixeira", alvo, na_lixeira))
+                    if mover:
+                        mover_item(c, alvo, prog)
+                        passos.append(("movido", c, alvo))
+                        self.mini.levar_cache(c, alvo)
+                        for p in self.paineis:
+                            p.caminho_mudou(c, alvo)
+                    else:
+                        copiar_item(c, alvo, prog)
+                        passos.append(("copiado", alvo))
+                        self.mini.levar_cache(c, alvo, copiar=True)
+                    feitos.append(alvo)
+                except Cancelado:
+                    raise
+                except OSError as ex:
+                    erros.append(f"{nome_do_item(c)}: {ex.strerror or ex}")
+        except Cancelado:
+            pass
+        finally:
+            QApplication.restoreOverrideCursor()
+            prog.fechar()
+        return feitos
+
+    def duplicar(self):
+        sel = self._mexiveis(self.ativo.selecionados()) if self.ativo else []
+        if not sel:
+            return
+        resolvido = [(c, nome_de_copia(os.path.dirname(c), nome_do_item(c), os.path.isdir(c)), False) for c in sel]
+        erros = []
+        feitos = self._executar(resolvido, False, erros)
+        if feitos:
+            self._registrar(self._texto_feito("duplicado", feitos), self._ultimos_passos)
+        self._depois_de_mudar(selecionar=feitos)
+        self._erros(erros)
+
+    def mover_para(self, caminhos=None):
+        caminhos = caminhos or (self.ativo.selecionados() if self.ativo else [])
+        if not caminhos:
+            return
+        dlg = DialogoEscolherPasta(self, self.pastas.lista, len(caminhos))
+        if dlg.exec() and dlg.resultado:
+            destino, mover = dlg.resultado
+            self.transferir(caminhos, destino, mover)
+
+    def nova_pasta(self):
+        p = self.ativo
+        destino = p.pasta_destino() if p else None
+        if not destino:
+            self.aviso.mostrar(T("Abra uma pasta pra criar outra dentro dela."), segundos=4)
+            return
+        alvo = nome_livre(destino, T("Nova pasta"), True)
+        try:
+            os.mkdir(alvo)
+        except OSError as ex:
+            QMessageBox.warning(self, nome_app(), T("Não foi possível criar a pasta:") + f"\n{ex.strerror or ex}")
+            return
+        self._registrar(T("Pasta criada: “{n}”", n=nome_do_item(alvo)), [("criado", alvo)])
+        self._depois_de_mudar(selecionar=[alvo])
+        QTimer.singleShot(0, lambda: p.editar(alvo))
+
+    def renomear_selecionado(self):
+        sel = self.ativo.selecionados() if self.ativo else []
+        if len(sel) == 1 and self._mexiveis(sel):
+            self.ativo.editar(sel[0])
+
+    def renomear(self, caminho, novo_nome):
+        novo_nome = novo_nome.strip()
+        if not caminho or not os.path.lexists(caminho) or self.e_raiz(caminho):
+            return
+        if novo_nome == nome_do_item(caminho):
+            return
+        erro = nome_invalido(novo_nome)
+        if erro:
+            QMessageBox.warning(self, T("Renomear"), erro)
+            return
+        if not os.path.isdir(caminho):
+            ext_antiga = os.path.splitext(caminho)[1].lower()
+            if ext_antiga and os.path.splitext(novo_nome)[1].lower() != ext_antiga:
+                r = QMessageBox.question(self, T("Renomear"),
+                                         T("Mudar a extensão pode fazer o arquivo não abrir mais. Mudar mesmo assim?"),
+                                         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                         QMessageBox.StandardButton.No)
+                if r != QMessageBox.StandardButton.Yes:
+                    return
+        alvo = os.path.join(os.path.dirname(caminho), novo_nome)
+        if os.path.lexists(alvo) and not mesmo_caminho(alvo, caminho):
+            QMessageBox.warning(self, T("Renomear"), T("Já existe um item chamado “{n}” nesta pasta.", n=novo_nome))
+            return
+        try:
+            os.rename(caminho, alvo)
+        except OSError as ex:
+            QMessageBox.warning(self, T("Renomear"), T("Não foi possível renomear:") + f"\n{ex.strerror or ex}")
+            return
+        self.mini.levar_cache(caminho, alvo)
+        for p in self.paineis:
+            p.caminho_mudou(caminho, alvo)
+        self._registrar(T("Renomeado para “{n}”", n=novo_nome), [("movido", caminho, alvo)])
+        self._depois_de_mudar(selecionar=[alvo])
+
+    def excluir(self):
+        sel = self.ativo.selecionados() if self.ativo else []
+        if not sel:
+            return
+        mexe = self._mexiveis(sel)
+        if not mexe:
+            QMessageBox.information(self, nome_app(), T(
+                "As pastas cadastradas não são apagadas por aqui. Pra tirar uma da biblioteca, use “Remover” "
+                "na lista da esquerda (os arquivos continuam no PC)."))
+            return
+        pergunta = (T("Mandar “{n}” para a Lixeira?", n=nome_do_item(mexe[0])) if len(mexe) == 1
+                    else T("Mandar {n} itens para a Lixeira?", n=num(len(mexe), 0)))
+        caixa = QMessageBox(QMessageBox.Icon.Question, T("Excluir"), pergunta,
+                            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
+        caixa.setInformativeText(T("Dá pra recuperar pela Lixeira do Windows ou com Desfazer (Ctrl+Z)."))
+        caixa.button(QMessageBox.StandardButton.Yes).setText(T("Mandar para a Lixeira"))
+        caixa.button(QMessageBox.StandardButton.No).setText(T("Cancelar"))
+        caixa.setDefaultButton(QMessageBox.StandardButton.Yes)
+        if caixa.exec() != QMessageBox.StandardButton.Yes:
+            return
+        passos, feitos, erros = [], [], []
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            for c in mexe:
+                na_lixeira = para_lixeira(c)
+                if na_lixeira is None:
+                    erros.append(T("{n}: não deu pra mandar pra Lixeira", n=nome_do_item(c)))
+                else:
+                    passos.append(("lixeira", c, na_lixeira))
+                    feitos.append(c)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if feitos:
+            self._registrar(self._texto_feito("lixeira", feitos), passos)
+        self._depois_de_mudar()
+        self._erros(erros)
+
+    def extrair(self, caminho):
+        """Descompacta o .zip numa pasta com o mesmo nome, ao lado dele."""
+        destino = nome_livre(os.path.dirname(caminho), os.path.splitext(nome_do_item(caminho))[0], True)
+        prog = None
+        try:
+            with zipfile.ZipFile(caminho) as z:
+                membros = [i for i in z.infolist() if "__macosx" not in i.filename.lower()]
+                prog = Progresso(self, T("Extraindo…"), sum(i.file_size for i in membros), len(membros))
+                os.mkdir(destino)
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                try:
+                    for i in membros:
+                        partes = [p for p in i.filename.replace("\\", "/").split("/") if p not in ("", ".", "..")]
+                        partes = [re.sub(r'[<>:"|?*]', "_", p).rstrip(" .") or "_" for p in partes]
+                        if not partes:
+                            continue
+                        alvo = os.path.join(destino, *partes)
+                        if i.is_dir():
+                            os.makedirs(alvo, exist_ok=True)
+                            continue
+                        os.makedirs(os.path.dirname(alvo), exist_ok=True)
+                        prog.texto(partes[-1])
+                        with z.open(i) as fo, open(alvo, "wb") as fd:
+                            while True:
+                                bloco = fo.read(4 << 20)
+                                if not bloco:
+                                    break
+                                fd.write(bloco)
+                                prog(len(bloco))
+                finally:
+                    QApplication.restoreOverrideCursor()
+        except Cancelado:
+            shutil.rmtree(destino, ignore_errors=True)
+            self._depois_de_mudar()
+            return
+        except (OSError, zipfile.BadZipFile, RuntimeError) as ex:
+            if os.path.isdir(destino):
+                shutil.rmtree(destino, ignore_errors=True)
+            QMessageBox.warning(self, nome_app(), T("Não foi possível extrair o arquivo:") + f"\n{ex}")
+            return
+        finally:
+            if prog:
+                prog.fechar()
+        self._registrar(T("Extraído em “{n}”", n=nome_do_item(destino)), [("copiado", destino)])
+        self._depois_de_mudar(selecionar=[destino])
+
+    def desfazer(self):
+        if not self.historico:
+            self.aviso.mostrar(T("Nada para desfazer."), segundos=3)
+            return
+        descricao, passos = self.historico.pop()
+        erros = []
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            for passo in reversed(passos):
+                try:
+                    desfazer_passo(passo, self.mini)
+                    if passo[0] == "movido":
+                        for p in self.paineis:
+                            p.caminho_mudou(passo[2], passo[1])
+                except OSError as ex:
+                    erros.append(str(ex.strerror or ex))
+        finally:
+            QApplication.restoreOverrideCursor()
+        voltaram = [p[1] for p in passos if p[0] in ("movido", "lixeira")]
+        self.aviso.mostrar(T("Desfeito: {d}", d=descricao), segundos=5)
+        self._depois_de_mudar(selecionar=voltaram)
+        self._erros(erros)
+
+    # ================= detalhes =================
+    def _selecao_mudou(self, painel):
+        if painel is self.ativo:
+            self._timer_detalhes.start()
+            self._atualizar_botoes()
+
+    def _itens_selecionados(self):
+        if self.ativo is None:
+            return []
+        return [(i.data(PAPEL_TIPO), i.data(Qt.ItemDataRole.UserRole)) for i in self.ativo.lista.selectedItems()
+                if i.data(Qt.ItemDataRole.UserRole) and i.data(PAPEL_TIPO) in ("modelo", "pasta")]
+
+    def _png(self, caminho):
+        png = self.mini.caminho_cache(caminho)
+        return png if png and os.path.isfile(png) else None
+
     def _acao_detalhe(self, botao):
         if not self._detalhe:
             return
-        tipo, caminho = self._detalhe
-        if tipo == "pasta":
+        tipo, alvo = self._detalhe
+        if tipo == "varios":
+            todos = self._modelos_de(alvo)
+            if botao in (1, 2) and todos and _confirmar_muitos(self, len(todos)):
+                (self.abrir_pedido if botao == 1 else self.adicionar_pedido).emit(todos)
+        elif tipo == "pasta":
             if botao == 1:
-                self.entrar(caminho)
+                self.ativo.entrar(alvo)
             elif botao == 2:
-                modelos = modelos_dentro(caminho)
+                modelos = modelos_dentro(alvo)
                 if modelos and _confirmar_muitos(self, len(modelos)):
                     self.adicionar_pedido.emit(modelos)
             else:
-                abrir_no_explorer(caminho)
+                abrir_no_explorer(alvo)
         else:
             if botao == 1:
-                self.abrir_pedido.emit([caminho])
+                self.abrir_pedido.emit([alvo])
             elif botao == 2:
-                self.adicionar_pedido.emit([caminho])
+                self.adicionar_pedido.emit([alvo])
             else:
-                mostrar_na_pasta(caminho)
+                mostrar_na_pasta(alvo)
 
-    def _mostrar_detalhes(self, it):
-        tipo = it.data(PAPEL_TIPO) if it is not None else None
-        caminho = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
-        if tipo not in ("modelo", "pasta") or not caminho:
+    def _mostrar_detalhes(self):
+        itens = self._itens_selecionados()
+        self._detalhe_exemplos = set()
+        b3_visivel = sys.platform == "win32"
+        if not itens:
             self._detalhe = None
             for b in (self.det_b1, self.det_b2, self.det_b3):
                 b.setEnabled(False)
             self.det_b1.setText(T("Abrir"))
             self.det_b2.setText(T("Adicionar à mesa"))
             self.det_b3.setText(T("Mostrar na pasta"))
+            self.det_b3.setVisible(b3_visivel)
             self.det_img.setPixmap(QPixmap())
             self.det_img.setText(T("Selecione um modelo\npara ver os detalhes"))
-            self.det_nome.setText("")
-            self.det_pasta.setText("")
-            self.det_info.setText("")
+            for lb in (self.det_nome, self.det_pasta, self.det_info):
+                lb.setText("")
             return
-        self._detalhe = (tipo, caminho)
         for b in (self.det_b1, self.det_b2, self.det_b3):
             b.setEnabled(True)
-        self.det_nome.setText(os.path.basename(caminho.rstrip("\\/")) or caminho)
-        self.det_pasta.setText(os.path.dirname(caminho))
         linhas = []
+        if len(itens) > 1:   # vários selecionados
+            caminhos = [c for _t, c in itens]
+            self._detalhe = ("varios", caminhos)
+            modelos = [c for t, c in itens if t == "modelo"]
+            pastas = [c for t, c in itens if t == "pasta"]
+            exemplos = modelos[:4]
+            total = 0
+            dentro = 0
+            for c in modelos:
+                try:
+                    total += os.path.getsize(c)
+                except OSError:
+                    pass
+            for pasta in pastas[:40]:
+                qtd, ex, tam, _subs = resumo_da_pasta(pasta, 2000)
+                dentro += qtd
+                total += tam
+                exemplos.extend(ex[:max(0, 4 - len(exemplos))])
+            self._detalhe_exemplos = set(exemplos)
+            self.det_img.setText("")
+            self.det_img.setPixmap(pixmap_pasta([self._png(e) for e in exemplos[:4]], 246))
+            self.det_nome.setText(T("{n} itens selecionados", n=num(len(itens), 0)))
+            self.det_pasta.setText("")
+            if modelos:
+                linhas.append(f"<b>{T('Modelos 3D')}:</b> {num(len(modelos), 0)}")
+            if pastas:
+                linhas.append(f"<b>{T('Pastas')}:</b> {num(len(pastas), 0)}"
+                              + (f" ({T('com {n} modelos', n=num(dentro, 0))})" if dentro else ""))
+            linhas.append(f"<b>{T('Tamanho total')}:</b> {num(total / (1024 * 1024), 1)} MB")
+            self.det_info.setText("<br>".join(linhas))
+            self.det_b1.setText(T("Abrir juntos"))
+            self.det_b2.setText(T("Adicionar à mesa"))
+            self.det_b3.setVisible(False)
+            return
+        tipo, caminho = itens[0]
+        self._detalhe = (tipo, caminho)
+        self.det_b3.setVisible(b3_visivel)
+        self.det_nome.setText(nome_do_item(caminho))
+        self.det_pasta.setText(os.path.dirname(caminho))
         if tipo == "pasta":
             self.det_b1.setText(T("Entrar na pasta"))
             self.det_b2.setText(T("Adicionar todos à mesa"))
             self.det_b3.setText(T("Mostrar no Explorer"))
             qtd, exemplos, total, subs = resumo_da_pasta(caminho)
-            pngs = []
-            for ex in exemplos:
-                png = self.mini.caminho_cache(ex)
-                pngs.append(png if png and os.path.isfile(png) else None)
+            self._detalhe_exemplos = set(exemplos)
             self.det_img.setText("")
-            self.det_img.setPixmap(pixmap_pasta(pngs, 246))
+            self.det_img.setPixmap(pixmap_pasta([self._png(e) for e in exemplos], 246))
             linhas.append(f"<b>{T('Modelos 3D')}:</b> {num(qtd, 0)}")
             linhas.append(f"<b>{T('Subpastas')}:</b> {num(subs, 0)}")
             linhas.append(f"<b>{T('Tamanho total')}:</b> {num(total / (1024 * 1024), 1)} MB")
@@ -2752,8 +4501,9 @@ class Biblioteca(QWidget, NavegadorPastas):
         self.det_b1.setText(T("Abrir"))
         self.det_b2.setText(T("Adicionar à mesa"))
         self.det_b3.setText(T("Mostrar na pasta"))
-        png = self.mini.caminho_cache(caminho)
-        if png and os.path.isfile(png):
+        self._detalhe_exemplos = {caminho}
+        png = self._png(caminho)
+        if png:
             self.det_img.setText("")
             self.det_img.setPixmap(QPixmap(png).scaled(246, 246, Qt.AspectRatioMode.KeepAspectRatio,
                                                        Qt.TransformationMode.SmoothTransformation))
@@ -2767,8 +4517,7 @@ class Biblioteca(QWidget, NavegadorPastas):
             linhas.append(f"<b>{T('Triângulos')}:</b> {num(info.get('tri', 0), 0)}")
         if caminho.lower().endswith(".zip"):
             try:
-                n = len(modelos_no_zip(caminho))
-                linhas.append(f"<b>{T('Modelos 3D no arquivo')}:</b> {n}")
+                linhas.append(f"<b>{T('Modelos 3D no arquivo')}:</b> {len(modelos_no_zip(caminho))}")
             except Exception:
                 linhas.append(f"<b>{T('arquivo .zip ilegível')}</b>")
         try:
@@ -2853,6 +4602,7 @@ class BibliotecaLateral(QWidget, NavegadorPastas):
         self._ligar_atalhos_voltar()
         self.mini.pronta.connect(self._miniatura_chegou)
         self.mini.cache_limpo.connect(lambda: self._carregada and self.carregar())
+        self.pastas.arquivos_mudaram.connect(lambda: self._carregada and self.carregar())
         self.pastas.mudaram.connect(self._pastas_mudaram)
         self._preencher_combo()
 
@@ -3026,6 +4776,7 @@ class Janela(QMainWindow):
         self._atalho([QKeySequence("Ctrl+Z")], self.desfazer)
         self._atalho([QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")], self.refazer)
         self._atalho([QKeySequence("Delete")], self.remover_objeto)
+        self._atalho(QKeySequence("F1"), self.mostrar_atalhos)
 
         self._carregar_cfg()
         self._atualizar_painel()
@@ -3294,6 +5045,14 @@ class Janela(QMainWindow):
         gv.addWidget(lb)
         v.addWidget(g)
 
+        g = QGroupBox(T("Atalhos do teclado"))
+        gv = QVBoxLayout(g)
+        b = QPushButton(T("Ver atalhos…"))
+        b.setToolTip("F1")
+        b.clicked.connect(self.mostrar_atalhos)
+        gv.addWidget(b)
+        v.addWidget(g)
+
         g = QGroupBox(T("Sobre"))
         gv = QVBoxLayout(g)
         b = QPushButton(T("Sobre o {nome}…", nome=nome_app()))
@@ -3313,6 +5072,47 @@ class Janela(QMainWindow):
         self.cmb_fatiador.blockSignals(True)
         self.cmb_fatiador.setCurrentIndex(self.cmb_fatiador.findData(nome))
         self.cmb_fatiador.blockSignals(False)
+
+    # ---- janela "Atalhos" ----
+    ATALHOS = (
+        ("Visualizador", (
+            ("Ctrl+O", "Abrir"), ("Ctrl+I", "Importar"), ("Ctrl+E", "Exportar"),
+            ("Ctrl+Z / Ctrl+Y", "Desfazer / refazer"), ("Del", "Remover o objeto selecionado"),
+            ("M · R · S", "Mover · girar · escalar"), ("D", "Medir"), ("F", "Ajustar à tela"),
+            ("Esc", "Soltar a ferramenta"), ("Botão esquerdo", "Orbitar"),
+            ("Botão direito", "Menu (arrastar: deslocar)"), ("Roda do mouse", "Zoom"))),
+        ("Biblioteca", (
+            ("Ctrl+C · Ctrl+X · Ctrl+V", "Copiar · recortar · colar"), ("Ctrl+D", "Duplicar"), ("F2", "Renomear"),
+            ("Del", "Mandar para a Lixeira"), ("Ctrl+Z", "Desfazer"), ("Ctrl+Shift+N", "Nova pasta"),
+            ("Ctrl+A", "Selecionar tudo"), ("Ctrl / Shift + clique", "Selecionar vários"),
+            ("Enter · duplo clique", "Abrir"), ("Backspace", "Voltar uma pasta"), ("F5", "Atualizar"),
+            ("Ctrl+T · Ctrl+W", "Nova aba · fechar aba"), ("F6", "Próxima janela"),
+            ("Ctrl + clique na pasta", "Abrir na próxima janela"), ("Arrastar · Ctrl + arrastar", "Mover · copiar"),
+            ("Dois cliques na aba", "Janela em tela cheia"), ("Ctrl + roda do mouse", "Tamanho das miniaturas"))),
+    )
+
+    def mostrar_atalhos(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle(T("Atalhos do teclado"))
+        v = QVBoxLayout(dlg)
+        linha = QHBoxLayout()
+        linha.setSpacing(24)
+        for titulo, itens in self.ATALHOS:
+            g = QGroupBox(T(titulo))
+            grade = QGridLayout(g)
+            grade.setHorizontalSpacing(16)
+            for i, (tecla, texto) in enumerate(itens):
+                lb = QLabel(f"<b>{T(tecla)}</b>")
+                lb.setStyleSheet(f"color: {COR_DESTAQUE};")
+                grade.addWidget(lb, i, 0)
+                grade.addWidget(QLabel(T(texto)), i, 1)
+            grade.setColumnStretch(1, 1)
+            linha.addWidget(g, 0, Qt.AlignmentFlag.AlignTop)
+        v.addLayout(linha)
+        botoes = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        botoes.rejected.connect(dlg.reject)
+        v.addWidget(botoes)
+        dlg.exec()
 
     # ---- janela "Sobre" ----
     def mostrar_sobre(self):
@@ -3515,6 +5315,7 @@ class Janela(QMainWindow):
 
     def closeEvent(self, e):
         self.cfg.setValue("geometria", self.saveGeometry())
+        self.biblioteca.salvar_estado()
         self.miniaturas.parar()
         super().closeEvent(e)
 
@@ -3620,6 +5421,9 @@ class Janela(QMainWindow):
         self._atualizar_painel()
 
     def dragEnterEvent(self, e):
+        if isinstance(e.source(), GradeArquivos):   # arrasto de dentro da biblioteca: só vale soltar numa janela dela
+            e.ignore()
+            return
         if any(u.toLocalFile().lower().endswith(EXTENSOES_ABRIR) for u in e.mimeData().urls()):
             e.acceptProposedAction()
 
@@ -3703,6 +5507,9 @@ class Janela(QMainWindow):
         self._atualizar_painel()
 
     def desfazer(self):
+        if self.paginas.currentIndex() == self.PAG_BIBLIOTECA:
+            self.biblioteca.desfazer()
+            return
         if self._no_visualizador() and self.visor._arr is None and self.cena.desfazer():
             self._refazer_tela()
             self.statusBar().showMessage(T("Ação desfeita"), 2000)
@@ -3713,6 +5520,9 @@ class Janela(QMainWindow):
             self.statusBar().showMessage(T("Ação refeita"), 2000)
 
     def remover_objeto(self):
+        if self.paginas.currentIndex() == self.PAG_BIBLIOTECA:
+            self.biblioteca.excluir()
+            return
         if not self._no_visualizador() or self.sel is None:
             return
         self.cena.registrar()
@@ -3963,6 +5773,29 @@ def aplicar_tema(app):
         QMenu::separator {{ height: 1px; background: #3c4046; margin: 4px 8px; }}
         QMenu::item:disabled {{ color: #666; }}
         QStatusBar {{ background: #17191c; color: #9aa0a6; }}
+        QFrame#painel {{ background: #1f2124; border: 1px solid #33363b; border-radius: 10px; }}
+        QFrame#painel[ativo="true"] {{ border: 1px solid {COR_DESTAQUE}; }}
+        QFrame#painel QTabBar::tab {{ padding: 4px 6px 4px 10px; margin-right: 2px; max-width: 180px; font-size: 12px; }}
+        QLabel#numero_painel {{ color: {COR_DESTAQUE}; font-size: 16px; font-weight: bold; padding: 0 2px; }}
+        QToolButton#mais_aba {{ background: transparent; border: 1px solid #3c4046; border-radius: 6px;
+                                font-weight: bold; min-width: 24px; min-height: 22px; }}
+        QToolButton#mais_aba:hover {{ border-color: {COR_DESTAQUE}; }}
+        QToolButton#segmento_meio {{ background: #2c2f34; border: 1px solid #3c4046; border-left: none; padding: 4px 12px; }}
+        QToolButton#segmento_meio:checked {{ background: {COR_DESTAQUE}; border-color: {COR_DESTAQUE}; }}
+        QToolButton#ferramenta {{ background: #2c2f34; border: 1px solid #3c4046; border-radius: 6px; padding: 5px 10px; }}
+        QToolButton#ferramenta:hover {{ border-color: {COR_DESTAQUE}; }}
+        QToolButton#ferramenta:disabled {{ color: #5c6066; border-color: #2c2f34; }}
+        QFrame#aviso {{ background: #26292d; border: 1px solid {COR_DESTAQUE}; border-radius: 8px; }}
+        QToolButton#fechar_aviso {{ background: transparent; border: none; color: #8a8f96; padding: 4px 8px; }}
+        QToolButton#fechar_aviso:hover {{ color: white; }}
+        QLineEdit#editor_nome {{ background: #15171a; border: 1px solid {COR_DESTAQUE}; padding: 2px 4px; }}
+        QSplitter::handle {{ background: transparent; }}
+        QSplitter::handle:hover {{ background: rgba(0,174,155,90); border-radius: 3px; }}
+        QTreeWidget {{ background: #15171a; border: 1px solid #33363b; border-radius: 8px; padding: 4px; }}
+        QTreeWidget::item {{ padding: 4px; }}
+        QTreeWidget::item:selected {{ background: rgba(0,174,155,110); color: white; }}
+        QProgressBar {{ background: #15171a; border: 1px solid #3c4046; border-radius: 5px; text-align: center; }}
+        QProgressBar::chunk {{ background: {COR_DESTAQUE}; border-radius: 4px; }}
     """)
 
 
