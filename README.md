@@ -56,7 +56,9 @@ A free alternative to the discontinued Windows 3D Viewer.
 | Undo / Redo | **Ctrl+Z** / **Ctrl+Y** |
 | Remove object | **Delete** |
 
-All shortcuts, including the library ones, are in **Settings → Keyboard shortcuts** (or **F1**).
+All shortcuts, including the library ones, are in **Settings → Keyboard shortcuts** (or **F1**). The most used tools are also in the toolbar at the top left of the plate.
+
+**Updates:** the GitHub version tells you at the bottom of the window when a new version is out (it checks GitHub at most once a day; you can turn it off in **Settings → Updates**). The Microsoft Store version is updated by the Store.
 
 ## Installation
 

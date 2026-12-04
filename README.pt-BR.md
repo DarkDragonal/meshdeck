@@ -56,7 +56,9 @@ Uma alternativa gratuita ao 3D Viewer do Windows, que foi descontinuado.
 | Desfazer / Refazer | **Ctrl+Z** / **Ctrl+Y** |
 | Remover objeto | **Delete** |
 
-Todos os atalhos, inclusive os da biblioteca, ficam em **Configurações → Atalhos do teclado** (ou **F1**).
+Todos os atalhos, inclusive os da biblioteca, ficam em **Configurações → Atalhos do teclado** (ou **F1**). As ferramentas mais usadas também ficam na barra no canto superior esquerdo da mesa.
+
+**Atualizações:** a versão do GitHub avisa no rodapé da janela quando sai versão nova (consulta o GitHub no máximo uma vez por dia; dá pra desligar em **Configurações → Atualizações**). A versão da Microsoft Store é atualizada pela própria loja.
 
 ## Instalação
 

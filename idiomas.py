@@ -986,4 +986,38 @@ TEXTOS = {
     "Janela em tela cheia": {"en": "Pane fills the screen", "es": "Panel a pantalla completa", "fr": "Volet en plein écran", "de": "Bereich füllt alles aus", "it": "Riquadro a tutto schermo", "ja": "ウィンドウを最大化"},
     "Ctrl + roda do mouse": {"en": "Ctrl + mouse wheel", "es": "Ctrl + rueda del ratón", "fr": "Ctrl + molette", "de": "Strg + Mausrad", "it": "Ctrl + rotella del mouse", "ja": "Ctrl + マウスホイール"},
     "Tamanho das miniaturas": {"en": "Thumbnail size", "es": "Tamaño de las miniaturas", "fr": "Taille des miniatures", "de": "Miniaturgröße", "it": "Dimensione miniature", "ja": "サムネイルのサイズ"},
+
+    # ---- aviso de atualização (v1.8.1) ----
+    "Procurando atualizações…": {"en": "Checking for updates…", "es": "Buscando actualizaciones…", "fr": "Recherche de mises à jour…", "de": "Suche nach Updates…", "it": "Ricerca aggiornamenti…", "ja": "アップデートを確認中…"},
+    "Atualizações": {"en": "Updates", "es": "Actualizaciones", "fr": "Mises à jour", "de": "Updates", "it": "Aggiornamenti", "ja": "アップデート"},
+    "Procurar atualizações ao abrir": {"en": "Check for updates on startup", "es": "Buscar actualizaciones al abrir", "fr": "Rechercher les mises à jour au démarrage", "de": "Beim Start nach Updates suchen", "it": "Cerca aggiornamenti all'avvio", "ja": "起動時にアップデートを確認"},
+    "Procurar agora": {"en": "Check now", "es": "Buscar ahora", "fr": "Rechercher maintenant", "de": "Jetzt suchen", "it": "Cerca ora", "ja": "今すぐ確認"},
+    "Versão instalada: {v}. O {nome} só consulta o GitHub para ver se há versão nova; nenhum dado seu é enviado.": {
+        "en": "Installed version: {v}. {nome} only asks GitHub whether there is a newer version; none of your data is sent.",
+        "es": "Versión instalada: {v}. {nome} solo consulta GitHub para ver si hay una versión nueva; no se envía ningún dato tuyo.",
+        "fr": "Version installée : {v}. {nome} interroge seulement GitHub pour savoir s'il existe une nouvelle version ; aucune de vos données n'est envoyée.",
+        "de": "Installierte Version: {v}. {nome} fragt nur bei GitHub nach, ob es eine neue Version gibt; es werden keine Daten von dir gesendet.",
+        "it": "Versione installata: {v}. {nome} chiede solo a GitHub se c'è una nuova versione; nessun tuo dato viene inviato.",
+        "ja": "インストール済みのバージョン: {v}。{nome} は新しいバージョンがあるかを GitHub に確認するだけで、あなたのデータは送信されません。"},
+    "Não foi possível procurar atualizações agora. Confira a internet e tente de novo.": {
+        "en": "Couldn't check for updates right now. Check your internet connection and try again.",
+        "es": "No se pudieron buscar actualizaciones ahora. Revisa tu conexión a internet e inténtalo de nuevo.",
+        "fr": "Impossible de rechercher les mises à jour pour le moment. Vérifiez votre connexion internet et réessayez.",
+        "de": "Updates konnten gerade nicht gesucht werden. Prüfe deine Internetverbindung und versuche es erneut.",
+        "it": "Impossibile cercare aggiornamenti ora. Controlla la connessione a internet e riprova.",
+        "ja": "現在アップデートを確認できません。インターネット接続を確認して、もう一度お試しください。"},
+    "O {nome} {v} já está disponível (você tem a {atual}).": {
+        "en": "{nome} {v} is available (you have {atual}).", "es": "{nome} {v} ya está disponible (tienes la {atual}).",
+        "fr": "{nome} {v} est disponible (vous avez la {atual}).", "de": "{nome} {v} ist verfügbar (du hast {atual}).",
+        "it": "{nome} {v} è disponibile (hai la {atual}).", "ja": "{nome} {v} が利用できます (現在のバージョンは {atual})。"},
+    "Baixar": {"en": "Download", "es": "Descargar", "fr": "Télécharger", "de": "Herunterladen", "it": "Scarica", "ja": "ダウンロード"},
+    "Agora não": {"en": "Not now", "es": "Ahora no", "fr": "Pas maintenant", "de": "Nicht jetzt", "it": "Non ora", "ja": "今はしない"},
+    "Você já está com a versão mais nova ({v}).": {
+        "en": "You already have the latest version ({v}).", "es": "Ya tienes la versión más reciente ({v}).",
+        "fr": "Vous avez déjà la dernière version ({v}).", "de": "Du hast bereits die neueste Version ({v}).",
+        "it": "Hai già la versione più recente ({v}).", "ja": "すでに最新バージョン ({v}) です。"},
+    "{nome} {v} disponível · Baixar": {
+        "en": "{nome} {v} available · Download", "es": "{nome} {v} disponible · Descargar",
+        "fr": "{nome} {v} disponible · Télécharger", "de": "{nome} {v} verfügbar · Herunterladen",
+        "it": "{nome} {v} disponibile · Scarica", "ja": "{nome} {v} が利用可能 · ダウンロード"},
 }

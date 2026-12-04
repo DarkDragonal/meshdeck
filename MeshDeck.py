@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-MeshDeck - versão 1.8 (antigo Visualizador STL)
+MeshDeck - versão 1.8.1 (antigo Visualizador STL)
 Abre modelos 3D (.stl, .3mf, .obj, .ply), mostra numa mesa de impressora e deixa
 mover, girar e redimensionar a peça arrastando os controles na própria peça.
 
@@ -683,6 +683,8 @@ import errno
 import time
 import shutil
 import hashlib
+import threading
+import urllib.request
 import subprocess
 
 import OpenGL
@@ -690,9 +692,9 @@ OpenGL.ERROR_CHECKING = False
 from OpenGL import GL as gl
 
 from PySide6.QtCore import (Qt, QSettings, QTimer, Signal, QObject, QRunnable, QThreadPool, QSize, QLocale,
-                            QProcess, QRectF, QEvent, QMimeData, QUrl, QByteArray, QFile, QPoint)
+                            QProcess, QRectF, QEvent, QMimeData, QUrl, QByteArray, QFile, QPoint, QPointF)
 from PySide6.QtGui import (QSurfaceFormat, QColor, QIcon, QAction, QKeySequence, QPalette, QImage,
-                           QPixmap, QPainter, QFont, QCursor, QPen, QDrag, QBrush, QShortcut)
+                           QPixmap, QPainter, QFont, QCursor, QPen, QDrag, QBrush, QShortcut, QPainterPath, QDesktopServices)
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QToolButton, QDoubleSpinBox,
@@ -709,7 +711,7 @@ LINK_KOFI = "https://ko-fi.com/darkdragonal"
 APP_NOME = "MeshDeck"   # nome do programa (não se traduz)
 # as pastas de dados e as configurações continuam com o nome antigo "VisualizadorSTL"
 # para quem atualizar não perder o cache de miniaturas nem as preferências
-VERSAO = "1.8"
+VERSAO = "1.8.1"
 COR_DESTAQUE = "#00ae9b"
 CORES_EIXOS = ((0.95, 0.32, 0.32), (0.36, 0.86, 0.36), (0.38, 0.58, 1.0))
 COR_HOVER = (1.0, 0.85, 0.2)
@@ -949,6 +951,7 @@ class Visor(QOpenGLWidget):
     alterado = Signal()            # uma peça mudou (fim de um arrasto)
     previa_mudou = Signal(object)  # medidas durante o arrasto
     selecao_mudou = Signal()
+    ferramenta_mudou = Signal()    # ligou ou desligou mover, girar, escalar ou medir
     menu_pedido = Signal(object)   # posição global do clique direito
 
     def __init__(self, cena, parent=None):
@@ -1032,10 +1035,11 @@ class Visor(QOpenGLWidget):
         if self.ferramenta:
             self.pilula.setText(T("{ferramenta}   ·   Esc para sair", ferramenta=T(self.NOMES_FERRAMENTAS[self.ferramenta])))
             self.pilula.adjustSize()
-            self.pilula.move(12, 12)
+            self.pilula.move(12, getattr(self, "y_pilula", 12))   # abaixo da barra de ferramentas
             self.pilula.show()
         else:
             self.pilula.hide()
+        self.ferramenta_mudou.emit()
 
     def _posicionar_medida(self):
         self.lb_medida.adjustSize()
@@ -2572,12 +2576,19 @@ class NavegadorPastas:
             QApplication.restoreOverrideCursor()
 
     def _miniatura_chegou(self, caminho, png):
+        # a miniatura pode chegar depois que a lista foi trocada ou esvaziada: aí o item já não existe
         it = self.itens.get(caminho)
         if it is not None:
-            it.setIcon(QIcon(png) if png else self._icone_erro)
+            try:
+                it.setIcon(QIcon(png) if png else self._icone_erro)
+            except RuntimeError:
+                self.itens.pop(caminho, None)
         for pasta, (_it, exemplos) in list(self.pastas_itens.items()):
             if caminho in exemplos:
-                self._pintar_pasta(pasta)
+                try:
+                    self._pintar_pasta(pasta)
+                except RuntimeError:
+                    self.pastas_itens.pop(pasta, None)
 
     def _duplo_clique(self, it):
         tipo = it.data(PAPEL_TIPO)
@@ -3419,6 +3430,88 @@ class PainelArquivos(QFrame, NavegadorPastas):
             self.lista.setCurrentItem(it)
             it.setSelected(True)
         self.bib.menu_itens(self, self.selecionados())
+
+
+def _icone_mesa(nome, cor="#e6e6e6"):
+    """Ícones da barra de ferramentas da mesa (desenhados aqui, sem arquivos de imagem)."""
+    escala = 2
+    pm = QPixmap(20 * escala, 20 * escala)
+    pm.fill(Qt.GlobalColor.transparent)
+    pm.setDevicePixelRatio(escala)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    caneta = QPen(QColor(cor), 1.7)
+    caneta.setCapStyle(Qt.PenCapStyle.RoundCap)
+    caneta.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(caneta)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+    def linha(x1, y1, x2, y2):
+        p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+
+    def ponta(x, y, dx, dy, t=3.2):   # ponta de seta em (x, y) apontando para (dx, dy)
+        n = math.hypot(dx, dy) or 1
+        dx, dy = dx / n, dy / n
+        linha(x, y, x - t * dx + t * 0.8 * dy, y - t * dy - t * 0.8 * dx)
+        linha(x, y, x - t * dx - t * 0.8 * dy, y - t * dy + t * 0.8 * dx)
+
+    if nome == "mover":
+        linha(10, 2.5, 10, 17.5)
+        linha(2.5, 10, 17.5, 10)
+        for x, y, dx, dy in ((10, 2.5, 0, -1), (10, 17.5, 0, 1), (2.5, 10, -1, 0), (17.5, 10, 1, 0)):
+            ponta(x, y, dx, dy, 2.8)
+    elif nome == "girar":
+        p.drawArc(QRectF(3.5, 3.5, 13, 13), 60 * 16, 280 * 16)
+        ponta(13.3, 4.4, 1, 0.55)
+    elif nome == "escala":
+        p.drawRect(QRectF(3, 9, 8, 8))
+        linha(9, 11, 16.5, 3.5)
+        ponta(16.5, 3.5, 1, -1, 3.4)
+    elif nome == "medir":
+        p.save()
+        p.translate(10, 10)
+        p.rotate(-40)
+        p.drawRoundedRect(QRectF(-8.5, -3.3, 17, 6.6), 1.2, 1.2)
+        for i, x in enumerate((-5.5, -3, -0.5, 2, 4.5)):
+            linha(x, -3.3, x, -3.3 + (3 if i % 2 == 0 else 1.8))
+        p.restore()
+    elif nome == "90":
+        p.drawArc(QRectF(2.5, 2.5, 15, 15), 90 * 16, -270 * 16)
+        ponta(10, 2.5, -1, 0, 2.8)
+        f = QFont()
+        f.setPixelSize(7)
+        f.setBold(True)
+        p.setFont(f)
+        p.drawText(QRectF(2.5, 2.5, 15, 15), Qt.AlignmentFlag.AlignCenter, "90")
+    elif nome == "centro":
+        p.drawEllipse(QRectF(5, 5, 10, 10))
+        for x1, y1, x2, y2 in ((10, 1.5, 10, 5), (10, 15, 10, 18.5), (1.5, 10, 5, 10), (15, 10, 18.5, 10)):
+            linha(x1, y1, x2, y2)
+        p.setBrush(QColor(cor))
+        p.drawEllipse(QRectF(8.6, 8.6, 2.8, 2.8))
+    elif nome == "organizar":
+        for x, y in ((3, 3), (11, 3), (3, 11), (11, 11)):
+            p.drawRoundedRect(QRectF(x, y, 6, 6), 1.2, 1.2)
+    elif nome in ("desfazer", "refazer"):
+        if nome == "refazer":
+            p.translate(20, 0)
+            p.scale(-1, 1)
+        caminho = QPainterPath(QPointF(4, 8))
+        caminho.lineTo(12, 8)
+        caminho.cubicTo(QPointF(18.5, 8), QPointF(18.5, 16.5), QPointF(12, 16.5))
+        caminho.lineTo(8, 16.5)
+        p.drawPath(caminho)
+        ponta(4, 8, -1, 0, 3.2)
+    p.end()
+    return pm
+
+
+def icone_mesa(nome):
+    ic = QIcon()
+    ic.addPixmap(_icone_mesa(nome), QIcon.Mode.Normal)
+    ic.addPixmap(_icone_mesa(nome, "#ffffff"), QIcon.Mode.Normal, QIcon.State.On)
+    ic.addPixmap(_icone_mesa(nome, "#5c6066"), QIcon.Mode.Disabled)
+    return ic
 
 
 def _icone_layout(n):
@@ -4650,6 +4743,7 @@ class BibliotecaLateral(QWidget, NavegadorPastas):
     def carregar(self):
         if not self.pastas.lista:
             self.lista.clear()
+            self.itens, self.pastas_itens = {}, {}
             self.pilha.setCurrentIndex(0)
             self.lb_qtd.setText("")
             self.lb_caminho.setText("")
@@ -4684,6 +4778,8 @@ class Janela(QMainWindow):
         self.visor.previa_mudou.connect(self._mostrar_medidas)
         self.visor.selecao_mudou.connect(self._atualizar_painel)
         self.visor.menu_pedido.connect(self._menu_contexto)
+        self.visor.ferramenta_mudou.connect(self._atualizar_barra_mesa)
+        self._montar_barra_mesa()
 
         self.pastas = Pastas(self.cfg)
         self.miniaturas = Miniaturas(lambda: self.visor.cor)
@@ -4780,6 +4876,83 @@ class Janela(QMainWindow):
 
         self._carregar_cfg()
         self._atualizar_painel()
+
+        # aviso de versão nova (só na versão do GitHub; a da loja se atualiza sozinha)
+        self.atualizacoes = Atualizacoes()
+        self.atualizacoes.resultado.connect(self._resultado_atualizacao)
+        self._procura_manual = False
+        self.lb_atualizacao = QLabel("")
+        self.lb_atualizacao.setTextFormat(Qt.TextFormat.RichText)
+        self.lb_atualizacao.linkActivated.connect(self._link_atualizacao)
+        self.lb_atualizacao.hide()
+        self.statusBar().addPermanentWidget(self.lb_atualizacao)
+        QTimer.singleShot(4000, self._procurar_atualizacao_auto)
+
+    # ---- aviso de atualização ----
+    def _procurar_atualizacao_auto(self):
+        if instalado_pela_loja() or not self.cfg.value("atualizacao_verificar", True, type=bool):
+            return
+        ultima = float(self.cfg.value("atualizacao_ultima", 0) or 0)
+        if time.time() - ultima < 20 * 3600:   # no máximo uma consulta por dia
+            conhecida = str(self.cfg.value("atualizacao_versao", "") or "")
+            if conhecida:
+                self._mostrar_aviso_atualizacao(conhecida, str(self.cfg.value("atualizacao_link", "") or LINK_GITHUB))
+            return
+        self._procura_manual = False
+        self.atualizacoes.procurar()
+
+    def procurar_atualizacao_agora(self):
+        self._procura_manual = True
+        self.statusBar().showMessage(T("Procurando atualizações…"), 5000)
+        self.atualizacoes.procurar()
+
+    def _resultado_atualizacao(self, r):
+        manual, self._procura_manual = self._procura_manual, False
+        if "erro" in r:
+            if manual:
+                QMessageBox.warning(self, nome_app(), T("Não foi possível procurar atualizações agora. "
+                                                        "Confira a internet e tente de novo."))
+            return
+        self.cfg.setValue("atualizacao_ultima", time.time())
+        nova = versao_mais_nova(r["versao"], VERSAO)
+        self.cfg.setValue("atualizacao_versao", r["versao"] if nova else "")
+        self.cfg.setValue("atualizacao_link", r["link"])
+        if nova:
+            if manual:
+                self.cfg.setValue("atualizacao_ignorada", "")
+            self._mostrar_aviso_atualizacao(r["versao"], r["link"])
+            if manual:
+                caixa = QMessageBox(QMessageBox.Icon.Information, nome_app(),
+                                    T("O {nome} {v} já está disponível (você tem a {atual}).", nome=nome_app(),
+                                      v=r["versao"], atual=VERSAO), parent=self)
+                b = caixa.addButton(T("Baixar"), QMessageBox.ButtonRole.AcceptRole)
+                caixa.addButton(T("Agora não"), QMessageBox.ButtonRole.RejectRole)
+                caixa.exec()
+                if caixa.clickedButton() is b:
+                    QDesktopServices.openUrl(QUrl(r["link"]))
+        else:
+            self.lb_atualizacao.hide()
+            if manual:
+                QMessageBox.information(self, nome_app(), T("Você já está com a versão mais nova ({v}).", v=VERSAO))
+
+    def _mostrar_aviso_atualizacao(self, versao, link):
+        if not versao_mais_nova(versao, VERSAO) or str(self.cfg.value("atualizacao_ignorada", "")) == versao:
+            self.lb_atualizacao.hide()
+            return
+        self._link_nova = link
+        self._versao_nova = versao
+        self.lb_atualizacao.setText(
+            f"<a href='baixar' style='color:{COR_DESTAQUE}; text-decoration:none;'>"
+            f"{T('{nome} {v} disponível · Baixar', nome=nome_app(), v=versao)}</a>"
+            f"&nbsp;&nbsp;<a href='ignorar' style='color:#8a8f96; text-decoration:none;'>{T('Agora não')}</a>&nbsp;")
+        self.lb_atualizacao.show()
+
+    def _link_atualizacao(self, alvo):
+        if alvo == "baixar":
+            QDesktopServices.openUrl(QUrl(getattr(self, "_link_nova", LINK_GITHUB)))
+        else:   # não avisa mais dessa versão (avisa de novo quando sair outra)
+            self.cfg.setValue("atualizacao_ignorada", getattr(self, "_versao_nova", ""))
+            self.lb_atualizacao.hide()
 
     # ---- montagem da tela ----
     def _atalho(self, tecla, funcao):
@@ -5044,6 +5217,23 @@ class Janela(QMainWindow):
         lb.setWordWrap(True)
         gv.addWidget(lb)
         v.addWidget(g)
+
+        if not instalado_pela_loja():   # a versão da loja é atualizada pela própria loja
+            g = QGroupBox(T("Atualizações"))
+            gv = QVBoxLayout(g)
+            cb = QCheckBox(T("Procurar atualizações ao abrir"))
+            cb.setChecked(self.cfg.value("atualizacao_verificar", True, type=bool))
+            cb.toggled.connect(lambda v: self.cfg.setValue("atualizacao_verificar", v))
+            gv.addWidget(cb)
+            b = QPushButton(T("Procurar agora"))
+            b.clicked.connect(self.procurar_atualizacao_agora)
+            gv.addWidget(b)
+            lb = QLabel(T("Versão instalada: {v}. O {nome} só consulta o GitHub para ver se há versão nova; "
+                          "nenhum dado seu é enviado.", v=VERSAO, nome=nome_app()))
+            lb.setObjectName("fraco")
+            lb.setWordWrap(True)
+            gv.addWidget(lb)
+            v.addWidget(g)
 
         g = QGroupBox(T("Atalhos do teclado"))
         gv = QVBoxLayout(g)
@@ -5640,7 +5830,73 @@ class Janela(QMainWindow):
             sb.setValue(float(dim[i]))
             sb.blockSignals(False)
 
+    # ---- barra de ferramentas em cima da mesa ----
+    def _montar_barra_mesa(self):
+        barra = QFrame(self.visor)
+        barra.setObjectName("barra3d")
+        lay = QHBoxLayout(barra)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(4)
+        self._botoes_mesa = {}
+
+        def botao(chave, icone, dica, funcao=None, checavel=False):
+            b = QToolButton()
+            b.setObjectName("icone_mesa")
+            b.setIcon(icone_mesa(icone))
+            b.setIconSize(QSize(20, 20))
+            b.setToolTip(dica)
+            b.setCheckable(checavel)
+            if funcao:
+                b.clicked.connect(lambda _=False: funcao())
+            lay.addWidget(b)
+            self._botoes_mesa[chave] = b
+            return b
+
+        def separador():
+            f = QFrame()
+            f.setObjectName("separador_mesa")
+            f.setFixedSize(1, 22)
+            lay.addWidget(f)
+
+        for chave, texto, tecla in (("mover", "Mover", "M"), ("girar", "Rotacionar", "R"),
+                                    ("escala", "Escalar", "S"), ("medir", "Medir distância", "D")):
+            botao(chave, chave, f"{T(texto)}  ({tecla})", lambda k=chave: self._alternar_ferramenta(k), True)
+        separador()
+        b = botao("90", "90", T("Rotação 90°"))
+        menu = QMenu(b)
+        for i, eixo in enumerate("XYZ"):
+            for graus in (-90, 90):
+                menu.addAction(f"{eixo}   {'−' if graus < 0 else '+'}90°", lambda e=i, g=graus: self._girar(e, g))
+        b.setMenu(menu)
+        b.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        botao("centro", "centro", T("Centralizar na mesa"), self._centralizar)
+        separador()
+        botao("organizar", "organizar", T("Organizar automaticamente"), self.organizar)
+        botao("desfazer", "desfazer", f"{T('Desfazer')}  (Ctrl+Z)", self.desfazer)
+        botao("refazer", "refazer", f"{T('Refazer')}  (Ctrl+Y)", self.refazer)
+        barra.adjustSize()
+        barra.move(12, 12)
+        self.barra_mesa = barra
+        self.visor.y_pilula = 12 + barra.sizeHint().height() + 8
+        self._atualizar_barra_mesa()
+
+    def _atualizar_barra_mesa(self):
+        if not hasattr(self, "_botoes_mesa"):
+            return
+        b = self._botoes_mesa
+        tem, sel = bool(self.cena.pecas), self.sel is not None
+        self.barra_mesa.setVisible(tem)
+        for k in ("mover", "girar", "escala", "medir"):
+            b[k].setEnabled(sel if k != "medir" else tem)
+            b[k].setChecked(self.visor.ferramenta == k)
+        b["90"].setEnabled(sel)
+        b["centro"].setEnabled(sel)
+        b["organizar"].setEnabled(tem)
+        b["desfazer"].setEnabled(bool(self.cena._desfazer))
+        b["refazer"].setEnabled(bool(self.cena._refazer))
+
     def _atualizar_painel(self):
+        self._atualizar_barra_mesa()
         self.lista_objetos.blockSignals(True)
         self.lista_objetos.clear()
         for i, m in enumerate(self.cena.pecas):
@@ -5747,6 +6003,10 @@ def aplicar_tema(app):
         QFrame#barra3d QToolButton {{ background: transparent; color: #e6e6e6; border: 1px solid transparent;
                                       border-radius: 7px; padding: 4px 8px; font-size: 12px; }}
         QFrame#barra3d QToolButton:hover {{ border-color: {COR_DESTAQUE}; }}
+        QFrame#barra3d QToolButton:disabled {{ color: #5c6066; }}
+        QFrame#barra3d QToolButton#icone_mesa {{ padding: 4px; min-width: 28px; min-height: 28px; }}
+        QFrame#barra3d QToolButton#icone_mesa::menu-indicator {{ image: none; width: 0; }}
+        QFrame#separador_mesa {{ background: #3c4046; border: none; }}
         QFrame#barra3d QToolButton:checked {{ background: {COR_DESTAQUE}; color: white; font-weight: bold; }}
         QMenu {{ background: #26292d; border: 1px solid #3c4046; padding: 4px; }}
         QMenu::item {{ padding: 6px 18px; border-radius: 4px; }}
@@ -5802,6 +6062,40 @@ def aplicar_tema(app):
 # ---------------------------------------------------------------------------
 #  Registro de erros (para descobrir problemas sem ver o console)
 # ---------------------------------------------------------------------------
+API_ULTIMA_VERSAO = "https://api.github.com/repos/DarkDragonal/meshdeck/releases/latest"
+
+
+def _numeros_versao(v):
+    return tuple(int(x) for x in re.findall(r"\d+", str(v))[:4])
+
+
+def versao_mais_nova(a, b):
+    """True se a versão a é mais nova que b ("1.8.1" > "1.8")."""
+    na, nb = _numeros_versao(a), _numeros_versao(b)
+    n = max(len(na), len(nb))
+    return na + (0,) * (n - len(na)) > nb + (0,) * (n - len(nb))
+
+
+class Atualizacoes(QObject):
+    """Pergunta ao GitHub qual é a versão mais nova (em segundo plano, sem travar a janela)."""
+    resultado = Signal(object)   # {"versao", "link"} ou {"erro"}
+
+    def procurar(self):
+        def tarefa():
+            try:
+                pedido = urllib.request.Request(API_ULTIMA_VERSAO, headers={
+                    "Accept": "application/vnd.github+json", "User-Agent": f"{APP_NOME}/{VERSAO}"})
+                with urllib.request.urlopen(pedido, timeout=8) as r:
+                    dados = json.loads(r.read().decode("utf-8"))
+                versao = str(dados.get("tag_name", "")).lstrip("vV")
+                if not versao:
+                    raise ValueError("sem tag_name")
+                self.resultado.emit({"versao": versao, "link": dados.get("html_url") or LINK_GITHUB})
+            except Exception as ex:
+                self.resultado.emit({"erro": repr(ex)})
+        threading.Thread(target=tarefa, daemon=True).start()
+
+
 def instalado_pela_loja():
     """True quando o programa roda como pacote MSIX (versão da Microsoft Store)."""
     if sys.platform != "win32":
