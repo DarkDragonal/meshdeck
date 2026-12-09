@@ -29,10 +29,11 @@ Uma alternativa gratuita ao 3D Viewer do Windows, que foi descontinuado.
 - **Vários objetos na mesa:** importe mais modelos, selecione com um clique e use **Organizar automaticamente** para distribuí-los sem encostar.
 - **Desfazer e refazer** (Ctrl+Z / Ctrl+Y) em todas as alterações.
 - **Volume de impressão configurável:** o objeto fica vermelho quando sai da área da mesa.
-- **Biblioteca** que funciona como o Explorer: entre nas pastas (botão ←, Backspace ou o botão voltar do mouse), as pastas mostram uma colagem dos modelos de dentro, alterne entre **Miniaturas** e **Lista**, ajuste o tamanho das miniaturas com a barra ou Ctrl + roda do mouse, busque por nome e veja os detalhes (dimensões, triângulos, tamanho e data).
+- **Biblioteca no estilo do Explorer do Windows 11:** voltar, avançar e pasta de cima no topo (Alt+← / Alt+→ e os botões laterais do mouse), **Recentes**, **Favoritos**, árvore de pastas, ordenar por nome, data, tamanho ou tipo, painel de **Detalhes** que abre, fecha e muda de largura (Alt+Shift+P); as pastas mostram uma colagem dos modelos de dentro, alterne entre **Miniaturas** e **Lista**, ajuste o tamanho das miniaturas com a barra ou Ctrl + roda do mouse, busque por nome e veja os detalhes (dimensões, triângulos, tamanho e data).
 - **Organize seus arquivos sem sair do programa:** copiar, recortar, colar, renomear (F2), duplicar, criar pasta, extrair .zip e excluir (vai para a Lixeira). Tudo pode ser desfeito com **Ctrl+Z**, e nomes repetidos perguntam se é para substituir, pular ou manter os dois.
 - **Até 4 janelas lado a lado**, cada uma com suas abas: arraste arquivos de uma para outra para mover (com Ctrl, copia) ou traga arquivos direto do Explorer do Windows.
-- **Exportar STL** e **salvar captura de tela (PNG)**.
+- **Exportar em STL, 3MF, OBJ ou PLY** e **tirar print da mesa (PNG)** pelo botão direito.
+- **Painel lateral com 5 abas:** Objeto, Peças na mesa (esconder, duplicar, ocupação da mesa), Biblioteca rápida (arraste para a mesa), Aparência (cores, nome e tamanho da mesa) e Configurações.
 - **Para quem imprime em 3D: abrir no fatiador.** Escolha o seu fatiador em **Configurações → Fatiador** (OrcaSlicer, PrusaSlicer, Bambu Studio, UltiMaker Cura, SuperSlicer, Creality Print, CHITUBOX, Lychee Slicer ou outro). Aí o botão direito num modelo da biblioteca ou na mesa ganha **Abrir no fatiador**. Da mesa, os objetos vão já na posição em que estão. Quem só quer ver os modelos pode ignorar essa opção.
 - **7 idiomas:** Português, English, Español, Français, Deutsch, Italiano e 日本語. O programa abre no idioma do Windows e pode ser trocado em **Configurações → Idioma**.
 
@@ -52,7 +53,7 @@ Uma alternativa gratuita ao 3D Viewer do Windows, que foi descontinuado.
 | Mover / Rotacionar / Escalar / Medir | **M** / **R** / **S** / **D** (Esc para sair) |
 | Rotação livre, sem travar de 5 em 5° | Segurar **Shift** enquanto arrasta o anel |
 | Ajustar à tela | **F** ou duplo clique |
-| Abrir / Importar / Exportar | **Ctrl+O** / **Ctrl+I** / **Ctrl+E** |
+| Abrir / Adicionar à mesa / Exportar | **Ctrl+O** / **Ctrl+I** / **Ctrl+E** |
 | Desfazer / Refazer | **Ctrl+Z** / **Ctrl+Y** |
 | Remover objeto | **Delete** |
 

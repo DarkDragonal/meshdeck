@@ -32,7 +32,9 @@ A free alternative to the discontinued Windows 3D Viewer.
 - **Library** that works like a file explorer: browse into folders (← button, Backspace or the mouse back button), folders show a collage of the models inside, switch between **Thumbnails** and **List**, resize thumbnails with a slider or Ctrl + mouse wheel, search by name and see details (dimensions, triangles, size and date).
 - **Manage your files without leaving the app:** copy, cut, paste, rename (F2), duplicate, new folder, extract .zip and delete (goes to the Recycle Bin). Everything can be undone with **Ctrl+Z**, and duplicate names ask whether to replace, skip or keep both.
 - **Up to 4 panes side by side**, each with its own tabs: drag files from one to another to move them (Ctrl copies) or drop files straight from Windows Explorer.
-- **Export STL** and **save screenshots (PNG)**.
+- **Export to STL, 3MF, OBJ or PLY** and **take a screenshot of the plate (PNG)** from the right-click menu.
+- **Side panel with 5 tabs:** Object, Parts on the plate (hide, duplicate, plate usage), Quick library (drag onto the plate), Appearance (colors, plate name and size) and Settings.
+- **Windows 11–style library:** back, forward and up at the top (Alt+← / Alt+→ and the mouse side buttons), **Recent**, **Favorites**, folder tree, sort by name, date, size or type, and a **Details** pane you can show, hide and resize (Alt+Shift+P).
 - **For 3D printing: open in your slicer.** Pick your slicer in **Settings → Slicer** (OrcaSlicer, PrusaSlicer, Bambu Studio, UltiMaker Cura, SuperSlicer, Creality Print, CHITUBOX, Lychee Slicer or any other). Right-clicking a model in the library or on the plate then shows **Open in slicer**. From the plate, objects keep their current position. If you only want to view models, you can ignore this option.
 - **7 languages:** Português (Brasil), English, Español, Français, Deutsch, Italiano and 日本語. The program starts in your Windows language and can be changed in **Settings → Language**.
 
@@ -52,7 +54,7 @@ A free alternative to the discontinued Windows 3D Viewer.
 | Move / Rotate / Scale / Measure | **M** / **R** / **S** / **D** (Esc to exit) |
 | Free rotation, without 5° steps | Hold **Shift** while dragging the ring |
 | Fit to screen | **F** or double-click |
-| Open / Import / Export | **Ctrl+O** / **Ctrl+I** / **Ctrl+E** |
+| Open / Add to plate / Export | **Ctrl+O** / **Ctrl+I** / **Ctrl+E** |
 | Undo / Redo | **Ctrl+Z** / **Ctrl+Y** |
 | Remove object | **Delete** |
 

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-MeshDeck - versão 1.8.1 (antigo Visualizador STL)
+MeshDeck - versão 1.9 (antigo Visualizador STL)
 Abre modelos 3D (.stl, .3mf, .obj, .ply), mostra numa mesa de impressora e deixa
 mover, girar e redimensionar a peça arrastando os controles na própria peça.
 
@@ -365,6 +365,7 @@ class Modelo:
         self.nome = nome or os.path.basename(caminho)
         self.original = tris
         self.versao = 0
+        self.oculto = False   # escondida na lista "Peças na mesa"
         self.restaurar()
 
     def restaurar(self):
@@ -679,6 +680,7 @@ def miniatura(tris, tam=160, cor=(0.31, 0.76, 0.97), yaw=-55.0, pitch=28.0):
 # ===========================================================================
 
 import json
+import html
 import errno
 import time
 import shutil
@@ -694,7 +696,7 @@ from OpenGL import GL as gl
 from PySide6.QtCore import (Qt, QSettings, QTimer, Signal, QObject, QRunnable, QThreadPool, QSize, QLocale,
                             QProcess, QRectF, QEvent, QMimeData, QUrl, QByteArray, QFile, QPoint, QPointF)
 from PySide6.QtGui import (QSurfaceFormat, QColor, QIcon, QAction, QKeySequence, QPalette, QImage,
-                           QPixmap, QPainter, QFont, QCursor, QPen, QDrag, QBrush, QShortcut, QPainterPath, QDesktopServices)
+                           QPixmap, QPainter, QFont, QCursor, QPen, QDrag, QBrush, QShortcut, QPainterPath, QDesktopServices, QActionGroup)
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QToolButton, QDoubleSpinBox,
@@ -702,16 +704,18 @@ from PySide6.QtWidgets import (
     QFileDialog, QMessageBox, QColorDialog, QFrame, QTabWidget, QListWidget, QListWidgetItem,
     QListView, QAbstractItemView, QLineEdit, QMenu, QDialog, QDialogButtonBox, QStackedWidget,
     QButtonGroup, QSizePolicy, QSlider, QTabBar, QSplitter, QStyledItemDelegate, QProgressDialog,
-    QToolTip, QTreeWidget, QTreeWidgetItem,
+    QToolTip, QTreeWidget, QTreeWidgetItem, QProgressBar,
 )
 
 AUTOR = "DarkDragonal"
 LINK_GITHUB = "https://github.com/DarkDragonal/meshdeck"
 LINK_KOFI = "https://ko-fi.com/darkdragonal"
-APP_NOME = "MeshDeck"   # nome do programa (não se traduz)
+APP_NOME = "MeshDeck"
+MESA_PADRAO = (220.0, 220.0, 250.0)
+FORMATOS_EXPORTAR = {"stl": "STL (.stl)…", "3mf": "3MF (.3mf)…", "obj": "OBJ (.obj)…", "ply": "PLY (.ply)…"}   # mesa genérica (largura, profundidade, altura em mm)   # nome do programa (não se traduz)
 # as pastas de dados e as configurações continuam com o nome antigo "VisualizadorSTL"
 # para quem atualizar não perder o cache de miniaturas nem as preferências
-VERSAO = "1.8.1"
+VERSAO = "1.9"
 COR_DESTAQUE = "#00ae9b"
 CORES_EIXOS = ((0.95, 0.32, 0.32), (0.36, 0.86, 0.36), (0.38, 0.58, 1.0))
 COR_HOVER = (1.0, 0.85, 0.2)
@@ -870,6 +874,43 @@ def salvar_3mf(caminho, pecas):
         z.writestr("[Content_Types].xml", tipos)
         z.writestr("_rels/.rels", rels)
         z.writestr("3D/3dmodel.model", modelo)
+
+
+def _malha_indexada(tris):
+    """Junta vértices repetidos: devolve (vértices, faces) e descarta triângulos degenerados."""
+    v = np.asarray(tris, dtype=np.float32).reshape(-1, 3)
+    unicos, inv = np.unique(v, axis=0, return_inverse=True)
+    faces = inv.reshape(-1, 3)
+    faces = faces[(faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2]) & (faces[:, 0] != faces[:, 2])]
+    return unicos, faces
+
+
+def salvar_obj(caminho, pecas):
+    """pecas = lista de (nome, triângulos). Cada peça vira um objeto 'o' no mesmo .obj."""
+    linhas, base = [f"# {APP_NOME}\n"], 1
+    for nome, tris in pecas:
+        vert, faces = _malha_indexada(tris)
+        linhas.append("o " + (re.sub(r"\s+", "_", os.path.splitext(nome)[0]) or "modelo") + "\n")
+        linhas.extend(f"v {a:.5f} {b:.5f} {c:.5f}\n" for a, b, c in vert.tolist())
+        linhas.extend(f"f {a + base} {b + base} {c + base}\n" for a, b, c in faces.tolist())
+        base += len(vert)
+    with open(caminho, "w", encoding="utf-8", newline="\n") as f:
+        f.writelines(linhas)
+
+
+def salvar_ply(caminho, tris):
+    """PLY binário (little endian) com vértices compartilhados."""
+    vert, faces = _malha_indexada(tris)
+    cab = (f"ply\nformat binary_little_endian 1.0\ncomment {APP_NOME}\n"
+           f"element vertex {len(vert)}\nproperty float x\nproperty float y\nproperty float z\n"
+           f"element face {len(faces)}\nproperty list uchar int vertex_indices\nend_header\n")
+    reg = np.zeros(len(faces), dtype=[("n", "u1"), ("i", "<i4", (3,))])
+    reg["n"] = 3
+    reg["i"] = faces
+    with open(caminho, "wb") as f:
+        f.write(cab.encode("ascii"))
+        f.write(vert.astype("<f4").tobytes())
+        f.write(reg.tobytes())
 
 
 EXTENSOES_ABRIR = FORMATOS + (".zip",)
@@ -1167,6 +1208,8 @@ class Visor(QOpenGLWidget):
         o, d = self._raio_mouse(m, self._mvp())
         melhor = None
         for peca in self.cena.pecas:
+            if getattr(peca, "oculto", False):
+                continue
             t = raio_toca_triangulos(o, d, peca.atual)
             if t is not None and (melhor is None or t < melhor[0]):
                 melhor = (t, peca)
@@ -1263,7 +1306,8 @@ class Visor(QOpenGLWidget):
         if self.mostrar_mesa:
             self._desenhar_mesa()
         for m in self.cena.pecas:
-            self._desenhar_peca(m)
+            if not getattr(m, "oculto", False):
+                self._desenhar_peca(m)
         if not self._sem_controles:
             self._desenhar_selecao()
             self._desenhar_medidas()
@@ -2550,6 +2594,14 @@ class NavegadorPastas:
 
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
+            especial = getattr(self, "_especial", None)
+            if especial == "recentes":   # modelos abertos por último (filtrados pela busca, se houver)
+                n = 0
+                for c in self._recentes():
+                    if os.path.isfile(c) and (not termo or termo in os.path.basename(c).lower()):
+                        self._adicionar_modelo(c)
+                        n += 1
+                return n
             if termo:   # busca: procura em todas as subpastas e mostra só os modelos achados
                 base = [self.atual] if self.atual else self.raizes()
                 n = 0
@@ -2566,7 +2618,7 @@ class NavegadorPastas:
                     if os.path.isdir(r):
                         self._adicionar_pasta(r)
                 return 0
-            subpastas, modelos = conteudo_da_pasta(self.atual)
+            subpastas, modelos = self._ordenar(*conteudo_da_pasta(self.atual))
             for s in subpastas:
                 self._adicionar_pasta(s)
             for c in modelos[:self.MAX_ARQUIVOS]:
@@ -2574,6 +2626,31 @@ class NavegadorPastas:
             return len(modelos)
         finally:
             QApplication.restoreOverrideCursor()
+
+    def _recentes(self):
+        return []
+
+    def _ordenar(self, subpastas, modelos):
+        """Ordem escolhida em "Ordenar" (as pastas sempre vêm antes dos modelos)."""
+        campo, decrescente = getattr(self, "ordem", ("nome", False))
+
+        def data(c):
+            try:
+                return os.path.getmtime(c)
+            except OSError:
+                return 0
+
+        def tamanho(c):
+            try:
+                return os.path.getsize(c)
+            except OSError:
+                return 0
+        nome = lambda c: os.path.basename(c).lower()
+        chave_pasta = data if campo == "data" else nome
+        chave_modelo = {"data": data, "tamanho": tamanho,
+                        "tipo": lambda c: (os.path.splitext(c)[1].lower(), nome(c))}.get(campo, nome)
+        return (sorted(subpastas, key=chave_pasta, reverse=decrescente),
+                sorted(modelos, key=chave_modelo, reverse=decrescente))
 
     def _miniatura_chegou(self, caminho, png):
         # a miniatura pode chegar depois que a lista foi trocada ou esvaziada: aí o item já não existe
@@ -2882,6 +2959,31 @@ class DelegadoNome(QStyledItemDelegate):
     def setModelData(self, ed, model, index):
         self.renomear.emit(index.data(Qt.ItemDataRole.UserRole) or "", ed.text())
 
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        # etiqueta com o tipo do arquivo (STL, 3MF…) no canto do cartão
+        view = self.parent()
+        if index.data(PAPEL_TIPO) != "modelo" or view.viewMode() != QListView.ViewMode.IconMode:
+            return
+        ext = os.path.splitext(index.data(Qt.ItemDataRole.UserRole) or "")[1].lstrip(".").upper()
+        if not ext:
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        f = QFont(option.font)
+        f.setPixelSize(10)
+        f.setBold(True)
+        painter.setFont(f)
+        largura = painter.fontMetrics().horizontalAdvance(ext) + 10
+        r = option.rect
+        caixa = QRectF(r.right() - largura - 8, r.top() + 8, largura, 16)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(20, 22, 24, 215))
+        painter.drawRoundedRect(caixa, 4, 4)
+        painter.setPen(QColor("#b8bdc3"))
+        painter.drawText(caixa, Qt.AlignmentFlag.AlignCenter, ext)
+        painter.restore()
+
     def updateEditorGeometry(self, ed, option, index):
         r = option.rect
         view = self.parent()
@@ -2901,6 +3003,7 @@ class GradeArquivos(QListWidget):
         super().__init__()
         self.painel = painel
         self._destaque = None
+        self._grade_base = None   # tamanho mínimo de cada cartão; a sobra da largura é dividida entre eles
         self.setObjectName("grade")
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -2910,6 +3013,28 @@ class GradeArquivos(QListWidget):
         self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.setDropIndicatorShown(False)
+
+    # --- os cartões ocupam toda a largura (como no Explorer) ---
+    def definir_grade(self, base):
+        self._grade_base = base
+        if base is None:
+            self.setGridSize(QSize())
+        else:
+            self._ajustar_grade()
+
+    def _ajustar_grade(self):
+        base = self._grade_base
+        if base is None:
+            return
+        largura = self.viewport().width() - 2
+        colunas = max(1, largura // base.width())
+        novo = QSize(max(base.width(), largura // colunas), base.height())
+        if novo != self.gridSize():
+            self.setGridSize(novo)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._ajustar_grade()
 
     # --- arrastar daqui ---
     def mimeTypes(self):
@@ -3053,13 +3178,32 @@ class PainelArquivos(QFrame, NavegadorPastas):
         self.numero = numero
         self._raiz = None
         self._ultimo = None          # último lugar mostrado (pra manter a rolagem)
-        self._estados = {}           # id da aba -> {"raiz", "atual"}
+        self._estados = {}           # id da aba -> {"raiz", "atual", "especial", "hist", "fut"}
         self._proximo_id = 0
+        self._especial = None        # "recentes" = mostrando os modelos abertos por último
+        self._lugar = None           # onde a aba está (para o histórico de voltar/avançar)
+        self._navegando = False
+        self.ordem = ("nome", False)
         self.setObjectName("painel")
 
         v = QVBoxLayout(self)
         v.setContentsMargins(6, 4, 6, 6)
         v.setSpacing(6)
+
+        # título pequeno da janela (só aparece com 2 ou mais janelas)
+        self.lb_titulo = QLabel("")
+        self.lb_titulo.setObjectName("titulo_painel")
+        self.lb_titulo.setTextFormat(Qt.TextFormat.RichText)
+        self.lb_titulo.hide()
+        v.addWidget(self.lb_titulo)
+
+        # abas e endereço ficam no topo da biblioteca, como no Explorer do Windows 11:
+        # o topo mostra o cabeçalho da janela ativa
+        self.cabecalho = QWidget()
+        self.cabecalho.setObjectName("cab_painel")
+        cv = QVBoxLayout(self.cabecalho)
+        cv.setContentsMargins(10, 6, 10, 6)
+        cv.setSpacing(6)
 
         # abas
         linha = QHBoxLayout()
@@ -3087,30 +3231,52 @@ class PainelArquivos(QFrame, NavegadorPastas):
         b.setToolTip(T("Nova aba (Ctrl+T)"))
         b.clicked.connect(lambda: self.nova_aba())
         linha.addWidget(b)
-        v.addLayout(linha)
+        linha.addStretch(0)
+        cv.addLayout(linha)
 
-        # caminho e busca
+        # endereço: voltar, avançar, pasta de cima, caminho, atualizar e busca
         linha = QHBoxLayout()
-        self.b_voltar = QToolButton()
-        self.b_voltar.setText("←")
-        self.b_voltar.setObjectName("navegar")
-        self.b_voltar.setToolTip(T("Voltar para a pasta anterior"))
-        self.b_voltar.clicked.connect(self.voltar)
-        linha.addWidget(self.b_voltar)
+        linha.setSpacing(4)
+
+        def botao_nav(icone, dica, funcao):
+            b = QToolButton()
+            b.setObjectName("nav_endereco")
+            b.setIcon(icone_mesa(icone))
+            b.setIconSize(QSize(18, 18))
+            b.setToolTip(dica)
+            b.clicked.connect(lambda _=False: funcao())
+            linha.addWidget(b)
+            return b
+        self.b_tras = botao_nav("voltar", T("Voltar") + "  (Alt+←)", self.historico_voltar)
+        self.b_frente = botao_nav("avancar", T("Avançar") + "  (Alt+→)", self.historico_avancar)
+        self.b_voltar = botao_nav("cima", T("Pasta de cima") + "  (Backspace)", self.voltar)
+        linha.addSpacing(4)
+        endereco = QFrame()
+        endereco.setObjectName("endereco")
+        le = QHBoxLayout(endereco)
+        le.setContentsMargins(10, 0, 10, 0)
+        le.setSpacing(8)
+        ic = QLabel()
+        ic.setPixmap(icone_mesa("pasta").pixmap(16, 16))
+        le.addWidget(ic)
         self.lb_caminho = QLabel("")
         self.lb_caminho.setTextFormat(Qt.TextFormat.RichText)
         self.lb_caminho.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse)
         self.lb_caminho.linkActivated.connect(self._caminho_clicado)
         self.lb_caminho.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        linha.addWidget(self.lb_caminho, 1)
+        le.addWidget(self.lb_caminho, 1)
+        linha.addWidget(endereco, 1)
+        botao_nav("atualizar", T("Atualizar") + "  (F5)", lambda: self.carregar())
         self.busca = QLineEdit()
         self.busca.setPlaceholderText(T("Buscar por nome…"))
         self.busca.setClearButtonEnabled(True)
         self.busca.setMinimumWidth(90)
         self.busca.setMaximumWidth(240)
+        self.busca.setMaximumWidth(300)
+        self.busca.setMinimumHeight(32)
         self.busca.textChanged.connect(self._busca_mudou)
         linha.addWidget(self.busca)
-        v.addLayout(linha)
+        cv.addLayout(linha)
 
         # grade
         self.pilha = QStackedWidget()
@@ -3130,8 +3296,10 @@ class PainelArquivos(QFrame, NavegadorPastas):
         self.pilha.addWidget(self.lista)
         v.addWidget(self.pilha, 1)
 
-        # rodapé: quantidade, modo e tamanho
-        linha = QHBoxLayout()
+        # quantidade, modo e tamanho: escondidos aqui, controlados pelo rodapé da biblioteca
+        self.rodape_painel = QWidget()
+        self.rodape_painel.hide()
+        linha = QHBoxLayout(self.rodape_painel)
         linha.setSpacing(0)
         self.lb_qtd = QLabel("")
         self.lb_qtd.setObjectName("fraco")
@@ -3158,7 +3326,7 @@ class PainelArquivos(QFrame, NavegadorPastas):
         self.sl_tam.setFixedWidth(110)
         self.sl_tam.valueChanged.connect(lambda _v: self._aplicar_visual())
         linha.addWidget(self.sl_tam)
-        v.addLayout(linha)
+        v.addWidget(self.rodape_painel)
 
         self._iniciar_navegacao()
         self._ligar_atalhos_voltar()
@@ -3179,7 +3347,7 @@ class PainelArquivos(QFrame, NavegadorPastas):
             icone = max(24, tam // 3)
             self.lista.setWrapping(False)
             self.lista.setWordWrap(False)
-            self.lista.setGridSize(QSize())
+            self.lista.definir_grade(None)
             self.lista.setSpacing(1)
             self.lista.setIconSize(QSize(icone, icone))
         else:
@@ -3187,10 +3355,11 @@ class PainelArquivos(QFrame, NavegadorPastas):
             self.lista.setWordWrap(True)
             self.lista.setSpacing(0)
             self.lista.setIconSize(QSize(tam, tam))
-            self.lista.setGridSize(QSize(max(tam + 30, 110), tam + (68 if tam >= 80 else 60)))
+            self.lista.definir_grade(QSize(max(tam + 40, 120), tam + (78 if tam >= 80 else 70)))
         self.sl_tam.setToolTip(T("Tamanho das miniaturas (Ctrl + roda do mouse)") + f"  ·  {tam} px")
         if salvar:
             self.bib.salvar_estado_depois()
+        self.bib.visual_mudou(self)
 
     def definir_ativo(self, sim, borda):
         self.setProperty("ativo", bool(sim and borda))
@@ -3200,6 +3369,14 @@ class PainelArquivos(QFrame, NavegadorPastas):
     def definir_numero(self, total):
         self.lb_numero.setText(NUMEROS_PAINEL[self.numero])
         self.lb_numero.setVisible(total > 1)
+        self.lb_titulo.setVisible(total > 1)
+        self._atualizar_titulo()
+
+    def _atualizar_titulo(self):
+        i = self.abas.currentIndex()
+        texto = self.abas.tabText(i) if i >= 0 else ""
+        self.lb_titulo.setText(f"<span style='color:{COR_DESTAQUE}; font-weight:bold'>"
+                               f"{NUMEROS_PAINEL[self.numero]}</span>&nbsp;&nbsp;{html.escape(texto)}")
 
     def eventFilter(self, obj, ev):
         tipo = ev.type()
@@ -3221,12 +3398,13 @@ class PainelArquivos(QFrame, NavegadorPastas):
     def raiz_escolhida(self):
         return self._raiz
 
-    def nova_aba(self, raiz=False, atual=None, ativar=True):
+    def nova_aba(self, raiz=False, atual=None, ativar=True, especial=None):
         if raiz is False:   # sem pedido: abre no mesmo lugar da aba atual
-            raiz, atual = self._raiz, self.atual
+            raiz, atual, especial = self._raiz, self.atual, self._especial
         ident = self._proximo_id
         self._proximo_id += 1
-        self._estados[ident] = {"raiz": raiz, "atual": atual if atual else raiz}
+        self._estados[ident] = {"raiz": raiz, "atual": atual if atual else raiz, "especial": especial,
+                                "hist": [], "fut": []}
         self.abas.blockSignals(True)
         i = self.abas.addTab("")
         self.abas.setTabData(i, ident)
@@ -3257,10 +3435,11 @@ class PainelArquivos(QFrame, NavegadorPastas):
         est = self._estado_aba(i) if i >= 0 else None
         if est is None:
             return
-        self._raiz, self.atual = est["raiz"], est["atual"]
+        self._raiz, self.atual, self._especial = est["raiz"], est["atual"], est.get("especial")
         self.busca.blockSignals(True)
         self.busca.clear()
         self.busca.blockSignals(False)
+        self._lugar = None   # trocar de aba não entra no histórico
         self.carregar()
         self.bib.salvar_estado_depois()
 
@@ -3268,22 +3447,118 @@ class PainelArquivos(QFrame, NavegadorPastas):
         i = self.abas.currentIndex()
         est = self._estado_aba(i) if i >= 0 else None
         if est is not None:
-            est["raiz"], est["atual"] = self._raiz, self.atual
+            est["raiz"], est["atual"], est["especial"] = self._raiz, self.atual, self._especial
             self._titulo_aba(i)
 
     def _titulo_aba(self, i):
         est = self._estado_aba(i)
         a = est["atual"] if est else None
-        self.abas.setTabText(i, nome_do_item(a) if a else T("Todas as pastas"))
-        self.abas.setTabToolTip(i, a or "")
+        if est and est.get("especial") == "recentes":
+            self.abas.setTabText(i, T("Recentes"))
+            self.abas.setTabToolTip(i, "")
+        else:
+            self.abas.setTabText(i, nome_do_item(a) if a else T("Todas as pastas"))
+            self.abas.setTabToolTip(i, a or "")
+        if i == self.abas.currentIndex():
+            self._atualizar_titulo()
+
+    # ---- histórico (voltar / avançar), recentes e endereço ----
+    def entrar(self, pasta):
+        self._especial = None
+        NavegadorPastas.entrar(self, pasta)
+
+    def voltar(self):
+        if not self._especial:
+            NavegadorPastas.voltar(self)
+
+    def abrir_local(self, raiz, atual, nova_aba=False):
+        """Abre uma pasta (ou "Todas as pastas", com raiz e atual None) nesta janela ou numa aba nova."""
+        if nova_aba:
+            self.nova_aba(raiz, atual)
+            return
+        self._raiz = raiz
+        self.entrar(atual)
+        self.bib.salvar_estado_depois()
+
+    def mostrar_recentes(self, nova_aba=False):
+        if nova_aba:
+            self.nova_aba(self._raiz, self.atual, especial="recentes")
+            return
+        self._especial = "recentes"
+        self.busca.blockSignals(True)
+        self.busca.clear()
+        self.busca.blockSignals(False)
+        self.carregar()
+        self.bib.salvar_estado_depois()
+
+    def _recentes(self):
+        return self.bib.recentes()
+
+    def _historico(self):
+        est = self._estado_aba(self.abas.currentIndex())
+        if est is None:
+            return None
+        est.setdefault("hist", [])
+        est.setdefault("fut", [])
+        return est
+
+    def _ir_lugar(self, lugar):
+        self._raiz, self.atual, self._especial = lugar
+        if self._raiz is not None and self._raiz not in self.pastas.lista:
+            self._raiz = None
+        self.busca.blockSignals(True)
+        self.busca.clear()
+        self.busca.blockSignals(False)
+        self._navegando = True
+        self.carregar()
+
+    def historico_voltar(self):
+        est = self._historico()
+        if est and est["hist"]:
+            est["fut"].append((self._raiz, self.atual, self._especial))
+            self._ir_lugar(est["hist"].pop())
+
+    def historico_avancar(self):
+        est = self._historico()
+        if est and est["fut"]:
+            est["hist"].append((self._raiz, self.atual, self._especial))
+            self._ir_lugar(est["fut"].pop())
+
+    def _anotar_historico(self):
+        novo = (self._raiz, self.atual, self._especial)
+        est = self._historico()
+        if est is not None and self._lugar is not None and novo != self._lugar and not self._navegando:
+            est["hist"].append(self._lugar)
+            del est["hist"][:-50]
+            est["fut"].clear()
+        self._lugar = novo
+        self._navegando = False
+        self.b_tras.setEnabled(bool(est and est["hist"]))
+        self.b_frente.setEnabled(bool(est and est["fut"]))
+
+    def _atualizar_botao_voltar(self):
+        self.b_voltar.setEnabled(not self._especial and self.pode_voltar() and not self._em_busca)
+
+    def _caminho_html(self):
+        if self._especial == "recentes" and not self._em_busca:
+            return f"<b>{T('Recentes')}</b>"
+        return NavegadorPastas._caminho_html(self)
+
+    def _filtro_voltar(self, obj, ev):
+        if ev.type() == QEvent.Type.MouseButtonPress:
+            if ev.button() == Qt.MouseButton.BackButton:
+                self.historico_voltar()
+                return True
+            if ev.button() == Qt.MouseButton.ForwardButton:
+                self.historico_avancar()
+                return True
+        return NavegadorPastas._filtro_voltar(self, obj, ev)
 
     def ir_para(self, raiz, nova_aba=False):
         if nova_aba:
             self.nova_aba(raiz, raiz)
             return
-        self._raiz = raiz
-        self.entrar(raiz)
-        self.bib.salvar_estado_depois()
+        self.abrir_local(raiz, raiz)
 
     def caminho_mudou(self, antigo, novo):
         """Uma pasta aberta numa aba foi renomeada ou movida: a aba acompanha."""
@@ -3313,8 +3588,9 @@ class PainelArquivos(QFrame, NavegadorPastas):
             self._raiz, self.atual = None, None
 
     def estado(self):
-        abas = [dict(self._estado_aba(i)) for i in range(self.abas.count()) if self._estado_aba(i)]
-        return {"abas": abas, "aba": self.abas.currentIndex(),
+        abas = [{k: e.get(k) for k in ("raiz", "atual", "especial")}
+                for e in (self._estado_aba(i) for i in range(self.abas.count())) if e]
+        return {"abas": abas, "aba": self.abas.currentIndex(), "ordem": list(self.ordem),
                 "modo": "lista" if self.grupo_modo.checkedId() == 1 else "miniaturas", "tam": self.sl_tam.value()}
 
     def restaurar(self, est, padrao):
@@ -3326,6 +3602,9 @@ class PainelArquivos(QFrame, NavegadorPastas):
         except (TypeError, ValueError):
             pass
         self.sl_tam.blockSignals(False)
+        ordem = est.get("ordem")
+        if (isinstance(ordem, list) and len(ordem) == 2 and ordem[0] in ("nome", "data", "tamanho", "tipo")):
+            self.ordem = (ordem[0], bool(ordem[1]))
         self._aplicar_visual(salvar=False)
         for a in est.get("abas") or []:
             if not isinstance(a, dict):
@@ -3335,7 +3614,7 @@ class PainelArquivos(QFrame, NavegadorPastas):
             if atual and (not os.path.isdir(atual) or not self.raiz_de(atual) or
                           (raiz and not dentro_de(atual, raiz))):
                 atual = raiz
-            self.nova_aba(raiz, atual, ativar=False)
+            self.nova_aba(raiz, atual, ativar=False, especial="recentes" if a.get("especial") == "recentes" else None)
         if self.abas.count() == 0:
             self.nova_aba(padrao, padrao)
         i = est.get("aba", 0)
@@ -3365,6 +3644,7 @@ class PainelArquivos(QFrame, NavegadorPastas):
             extra = " " + T("(limite de {n})", n=num(self.MAX_ARQUIVOS, 0)) if n >= self.MAX_ARQUIVOS else ""
             self.lb_qtd.setText(T("Modelos: {n}", n=num(n, 0)) + extra if (self._em_busca or n) else "")
         self._sincronizar_aba()
+        self._anotar_historico()
         self._ultimo = (self.atual, self.busca.text())
         if selecionar:
             self.selecionar(selecionar)
@@ -3414,7 +3694,7 @@ class PainelArquivos(QFrame, NavegadorPastas):
 
     def pasta_destino(self):
         """A pasta aberta (onde caem "Colar", "Nova pasta" e o que se solta no vazio)."""
-        if self.atual and not self._em_busca and os.path.isdir(self.atual):
+        if self.atual and not self._em_busca and not self._especial and os.path.isdir(self.atual):
             return self.atual
         return None
 
@@ -3492,6 +3772,130 @@ def _icone_mesa(nome, cor="#e6e6e6"):
     elif nome == "organizar":
         for x, y in ((3, 3), (11, 3), (3, 11), (11, 11)):
             p.drawRoundedRect(QRectF(x, y, 6, 6), 1.2, 1.2)
+    elif nome in ("voltar", "avancar", "cima"):
+        if nome == "voltar":
+            linha(16, 10, 4, 10); ponta(4, 10, -1, 0, 4)
+        elif nome == "avancar":
+            linha(4, 10, 16, 10); ponta(16, 10, 1, 0, 4)
+        else:
+            linha(10, 17, 10, 4); ponta(10, 4, 0, -1, 4)
+    elif nome == "atualizar":
+        p.drawArc(QRectF(3.5, 3.5, 13, 13), 30 * 16, 300 * 16)
+        ponta(16.2, 6.2, 0.5, 1, 3)
+    elif nome == "recortar":
+        p.drawEllipse(QRectF(2.5, 12, 5, 5))
+        p.drawEllipse(QRectF(12.5, 12, 5, 5))
+        linha(6.5, 12.5, 15, 2.5)
+        linha(13.5, 12.5, 5, 2.5)
+    elif nome == "copiar":
+        p.drawRoundedRect(QRectF(7, 7, 10, 10.5), 1.8, 1.8)
+        caminho = QPainterPath(QPointF(13, 7))
+        caminho.lineTo(13, 4.2)
+        caminho.quadTo(13, 3, 11.8, 3)
+        caminho.lineTo(4.2, 3)
+        caminho.quadTo(3, 3, 3, 4.2)
+        caminho.lineTo(3, 12)
+        caminho.quadTo(3, 13.2, 4.2, 13.2)
+        caminho.lineTo(7, 13.2)
+        p.drawPath(caminho)
+    elif nome == "colar":
+        p.drawRoundedRect(QRectF(4, 4, 12, 14), 1.8, 1.8)
+        p.drawRoundedRect(QRectF(7.5, 2.5, 5, 3), 1, 1)
+        linha(7.5, 10, 12.5, 10)
+        linha(7.5, 13.5, 11, 13.5)
+    elif nome == "renomear":
+        caminho = QPainterPath(QPointF(3.5, 16.5))
+        caminho.lineTo(3.5, 13)
+        caminho.lineTo(12.5, 4)
+        caminho.lineTo(16, 7.5)
+        caminho.lineTo(7, 16.5)
+        caminho.closeSubpath()
+        p.drawPath(caminho)
+        linha(10.5, 6, 14, 9.5)
+    elif nome == "excluir":
+        linha(3, 5.5, 17, 5.5)
+        linha(8, 5.5, 8, 3)
+        linha(8, 3, 12, 3)
+        linha(12, 3, 12, 5.5)
+        caminho = QPainterPath(QPointF(5, 5.5))
+        caminho.lineTo(6, 17)
+        caminho.lineTo(14, 17)
+        caminho.lineTo(15, 5.5)
+        p.drawPath(caminho)
+        linha(8.6, 9, 8.8, 14)
+        linha(11.4, 9, 11.2, 14)
+    elif nome == "ordenar":
+        linha(5.5, 3, 5.5, 17); ponta(5.5, 17, 0, 1, 3)
+        linha(10, 5, 17, 5)
+        linha(10, 10, 15, 10)
+        linha(10, 15, 13, 15)
+    elif nome == "exibir":
+        for x, y in ((3, 3), (11, 3), (3, 11), (11, 11)):
+            p.drawRoundedRect(QRectF(x, y, 6, 6), 1.2, 1.2)
+    elif nome == "detalhes":
+        p.drawRoundedRect(QRectF(2.5, 3.5, 15, 13), 2, 2)
+        linha(11.5, 3.5, 11.5, 16.5)
+        linha(13.5, 7, 15.5, 7)
+        linha(13.5, 10, 15.5, 10)
+    elif nome == "mais":
+        linha(10, 4, 10, 16)
+        linha(4, 10, 16, 10)
+    elif nome == "relogio":
+        p.drawEllipse(QRectF(2.5, 2.5, 15, 15))
+        linha(10, 6, 10, 10)
+        linha(10, 10, 13, 12)
+    elif nome == "estrela":
+        caminho = QPainterPath()
+        for i in range(10):
+            r = 7.5 if i % 2 == 0 else 3.2
+            a = math.radians(-90 + i * 36)
+            pt = QPointF(10 + r * math.cos(a), 10.5 + r * math.sin(a))
+            if i == 0:
+                caminho.moveTo(pt)
+            else:
+                caminho.lineTo(pt)
+        caminho.closeSubpath()
+        p.setBrush(QColor(cor))
+        p.drawPath(caminho)
+    elif nome == "pasta":
+        caminho = QPainterPath(QPointF(2.5, 5))
+        caminho.lineTo(8, 5)
+        caminho.lineTo(9.8, 7)
+        caminho.lineTo(17.5, 7)
+        caminho.lineTo(17.5, 16)
+        caminho.lineTo(2.5, 16)
+        caminho.closeSubpath()
+        p.drawPath(caminho)
+    elif nome == "cubo":
+        caminho = QPainterPath(QPointF(10, 2.5))
+        for x, y in ((17, 6.3), (17, 13.7), (10, 17.5), (3, 13.7), (3, 6.3)):
+            caminho.lineTo(x, y)
+        caminho.closeSubpath()
+        p.drawPath(caminho)
+        linha(10, 10, 17, 6.3)
+        linha(10, 10, 3, 6.3)
+        linha(10, 10, 10, 17.5)
+    elif nome == "camadas":
+        caminho = QPainterPath(QPointF(10, 3))
+        caminho.lineTo(17.5, 7)
+        caminho.lineTo(10, 11)
+        caminho.lineTo(2.5, 7)
+        caminho.closeSubpath()
+        p.drawPath(caminho)
+        for y in (10.5, 14):
+            linha(2.5, y, 10, y + 4)
+            linha(10, y + 4, 17.5, y)
+    elif nome == "paleta":
+        p.drawEllipse(QRectF(2.5, 2.5, 15, 15))
+        p.setBrush(QColor(cor))
+        for x, y in ((6.8, 8.5), (10, 6), (13.2, 8.5)):
+            p.drawEllipse(QPointF(x, y), 1.3, 1.3)
+    elif nome == "engrenagem":
+        p.drawEllipse(QRectF(7, 7, 6, 6))
+        for i in range(8):
+            a = math.radians(i * 45)
+            linha(10 + 5.2 * math.cos(a), 10 + 5.2 * math.sin(a), 10 + 8 * math.cos(a), 10 + 8 * math.sin(a))
+        p.drawEllipse(QRectF(4.8, 4.8, 10.4, 10.4))
     elif nome in ("desfazer", "refazer"):
         if nome == "refazer":
             p.translate(20, 0)
@@ -3575,55 +3979,196 @@ class Biblioteca(QWidget):
 
     # ================= montagem =================
     def _montar(self):
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(12, 12, 12, 12)
-        lay.setSpacing(12)
+        externo = QVBoxLayout(self)
+        externo.setContentsMargins(0, 0, 0, 0)
+        externo.setSpacing(0)
+        # topo de ponta a ponta (como no Explorer do 11): abas e endereço da janela ativa
+        self.topo = QFrame()
+        self.topo.setObjectName("topo_bib")
+        tl = QVBoxLayout(self.topo)
+        tl.setContentsMargins(0, 0, 0, 0)
+        self.pilha_topo = QStackedWidget()
+        tl.addWidget(self.pilha_topo)
+        externo.addWidget(self.topo)
+        self._barra_topo = QVBoxLayout()   # recebe a barra de comandos logo abaixo
+        self._barra_topo.setContentsMargins(0, 0, 0, 0)
+        externo.addLayout(self._barra_topo)
+        lay = QHBoxLayout()
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        externo.addLayout(lay, 1)
 
-        # --- pastas cadastradas ---
-        esq = QFrame()
-        esq.setObjectName("cartao")
-        esq.setFixedWidth(240)
-        v = QVBoxLayout(esq)
-        v.setContentsMargins(12, 10, 12, 12)
-        titulo = QLabel(T("Pastas"))
-        titulo.setObjectName("titulo")
-        v.addWidget(titulo)
-        self.lista_pastas = QListWidget()
-        self.lista_pastas.itemClicked.connect(lambda it: self._clique_pasta(it))
-        self.lista_pastas.viewport().installEventFilter(self)
-        v.addWidget(self.lista_pastas, 1)
-        self.lb_dica_pastas = QLabel(T("Clique: abre na janela ativa\nCtrl + clique: abre na próxima"))
+        # --- painel de navegação (esquerda) ---
+        nav = QFrame()
+        nav.setObjectName("nav_bib")
+        nav.setFixedWidth(250)
+        v = QVBoxLayout(nav)
+        v.setContentsMargins(10, 10, 10, 10)
+        v.setSpacing(2)
+        self.b_recentes = QPushButton(T("Recentes"))
+        self.b_recentes.setObjectName("item_nav")
+        self.b_recentes.setIcon(icone_mesa("relogio"))
+        self.b_recentes.setToolTip(T("Modelos abertos por último (Ctrl + clique: em nova aba)"))
+        self.b_recentes.clicked.connect(self._clique_recentes)
+        v.addWidget(self.b_recentes)
+
+        self.lb_favoritos = QLabel(T("Favoritos").upper())
+        self.lb_favoritos.setObjectName("secao_nav")
+        v.addWidget(self.lb_favoritos)
+        self.lista_favoritos = QListWidget()
+        self.lista_favoritos.setObjectName("lista_nav")
+        self.lista_favoritos.setFrameShape(QFrame.Shape.NoFrame)
+        self.lista_favoritos.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.lista_favoritos.itemClicked.connect(lambda it: self._abrir_caminho(it.data(Qt.ItemDataRole.UserRole)))
+        self.lista_favoritos.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.lista_favoritos.customContextMenuRequested.connect(self._menu_favorito)
+        self.lista_favoritos.viewport().installEventFilter(self)
+        v.addWidget(self.lista_favoritos)
+        self.lb_sem_favoritos = QLabel(T("Botão direito numa pasta → Fixar em Favoritos"))
+        self.lb_sem_favoritos.setObjectName("fraco")
+        self.lb_sem_favoritos.setWordWrap(True)
+        self.lb_sem_favoritos.setContentsMargins(10, 2, 6, 4)
+        v.addWidget(self.lb_sem_favoritos)
+
+        lb = QLabel(T("Pastas da biblioteca").upper())
+        lb.setObjectName("secao_nav")
+        v.addWidget(lb)
+        self.arvore = QTreeWidget()
+        self.arvore.setObjectName("arvore_nav")
+        self.arvore.setHeaderHidden(True)
+        self.arvore.setFrameShape(QFrame.Shape.NoFrame)
+        self.arvore.setIndentation(14)
+        self.arvore.setIconSize(QSize(16, 16))
+        self.arvore.itemClicked.connect(lambda it, _c: self._abrir_caminho(it.data(0, Qt.ItemDataRole.UserRole),
+                                                                           raiz_item=it.parent() is None))
+        self.arvore.itemExpanded.connect(self._arvore_expandiu)
+        self.arvore.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.arvore.customContextMenuRequested.connect(self._menu_arvore)
+        self.arvore.viewport().installEventFilter(self)
+        v.addWidget(self.arvore, 1)
+        self.lb_dica_pastas = QLabel(T("Ctrl + clique: abre na próxima janela"))
         self.lb_dica_pastas.setObjectName("fraco")
         self.lb_dica_pastas.setWordWrap(True)
+        self.lb_dica_pastas.setContentsMargins(10, 2, 6, 2)
         v.addWidget(self.lb_dica_pastas)
         linha = QHBoxLayout()
         b = QPushButton(T("Adicionar pasta…"))
         b.setObjectName("principal")
+        b.setIcon(icone_mesa("mais"))
         b.clicked.connect(self.adicionar_pasta)
-        linha.addWidget(b)
-        b = QPushButton(T("Remover"))
-        b.setToolTip(T("Remove a pasta da biblioteca (os arquivos não são apagados)"))
+        linha.addWidget(b, 1)
+        b = QToolButton()
+        b.setObjectName("cmd_icone")
+        b.setIcon(icone_mesa("excluir"))
+        b.setIconSize(QSize(18, 18))
+        b.setToolTip(T("Remover a pasta selecionada da biblioteca (os arquivos não são apagados)"))
         b.clicked.connect(self.remover_pasta)
         linha.addWidget(b)
+        v.addSpacing(6)
         v.addLayout(linha)
-        divisoria = QFrame()
-        divisoria.setObjectName("divisoria")
-        v.addWidget(divisoria)
         self.lb_cache = QLabel("")
         self.lb_cache.setObjectName("fraco")
         self.lb_cache.setWordWrap(True)
+        self.lb_cache.setContentsMargins(4, 6, 4, 0)
         v.addWidget(self.lb_cache)
         b = QPushButton(T("Limpar cache de miniaturas"))
+        b.setObjectName("plano")
         b.setToolTip(T("Apaga as miniaturas salvas. Elas são geradas de novo quando necessário."))
         b.clicked.connect(self.limpar_cache)
         v.addWidget(b)
-        lay.addWidget(esq)
+        lay.addWidget(nav)
 
-        # --- meio: barra de ferramentas, janelas e aviso ---
-        meio = QVBoxLayout()
-        meio.setSpacing(8)
-        barra = QHBoxLayout()
-        barra.setSpacing(0)
+        # --- meio: barra de comandos, janelas e rodapé ---
+        meio = QWidget()
+        mv = QVBoxLayout(meio)
+        mv.setContentsMargins(10, 10, 10, 0)
+        mv.setSpacing(8)
+        barra = QFrame()
+        barra.setObjectName("barra_comandos")
+        bl = QHBoxLayout(barra)
+        bl.setContentsMargins(12, 5, 12, 5)
+        bl.setSpacing(2)
+        self.botoes = {}
+        self.b_novo = QToolButton()
+        self.b_novo.setObjectName("cmd_novo")
+        self.b_novo.setText(T("Novo"))
+        self.b_novo.setIcon(icone_mesa("mais"))
+        self.b_novo.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.b_novo.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(self.b_novo)
+        a = menu.addAction(icone_mesa("pasta"), T("Nova pasta"), self.nova_pasta)
+        a.setShortcut(QKeySequence("Ctrl+Shift+N"))
+        a.setShortcutVisibleInContextMenu(True)
+        menu.addAction(icone_mesa("mais"), T("Adicionar pasta à biblioteca…"), self.adicionar_pasta)
+        self.b_novo.setMenu(menu)
+        bl.addWidget(self.b_novo)
+        self.botoes["nova"] = menu.actions()[0]   # "Nova pasta" só vale com uma pasta aberta
+
+        def separador():
+            f = QFrame()
+            f.setObjectName("separador_mesa")
+            f.setFixedSize(1, 22)
+            bl.addSpacing(6)
+            bl.addWidget(f)
+            bl.addSpacing(6)
+
+        def icone(chave, nome, texto, tecla, funcao):
+            b = QToolButton()
+            b.setObjectName("cmd_icone")
+            b.setIcon(icone_mesa(nome))
+            b.setIconSize(QSize(18, 18))
+            b.setToolTip(f"{texto}  ({tecla})")
+            b.clicked.connect(lambda _=False, f=funcao: f())
+            bl.addWidget(b)
+            self.botoes[chave] = b
+
+        def texto_menu(nome, texto):
+            b = QToolButton()
+            b.setObjectName("cmd_texto")
+            b.setText(texto)
+            b.setIcon(icone_mesa(nome))
+            b.setIconSize(QSize(16, 16))
+            b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            b.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+            bl.addWidget(b)
+            return b
+
+        separador()
+        icone("recortar", "recortar", T("Recortar"), "Ctrl+X", self.recortar)
+        icone("copiar", "copiar", T("Copiar"), "Ctrl+C", self.copiar)
+        icone("colar", "colar", T("Colar"), "Ctrl+V", self.colar)
+        icone("renomear", "renomear", T("Renomear"), "F2", self.renomear_selecionado)
+        icone("excluir", "excluir", T("Excluir"), "Del", self.excluir)
+        separador()
+        self.b_ordenar = texto_menu("ordenar", T("Ordenar"))
+        self.menu_ordenar = QMenu(self.b_ordenar)
+        self.menu_ordenar.aboutToShow.connect(self._preparar_menu_ordenar)
+        self.b_ordenar.setMenu(self.menu_ordenar)
+        self.b_exibir = texto_menu("exibir", T("Exibir"))
+        self.menu_exibir = QMenu(self.b_exibir)
+        self.menu_exibir.aboutToShow.connect(self._preparar_menu_exibir)
+        self.b_exibir.setMenu(self.menu_exibir)
+        b = QToolButton()
+        b.setObjectName("cmd_texto")
+        b.setText(T("Desfazer"))
+        b.setIcon(icone_mesa("desfazer"))
+        b.setIconSize(QSize(16, 16))
+        b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        b.clicked.connect(lambda _=False: self.desfazer())
+        bl.addWidget(b)
+        self.botoes["desfazer"] = b
+        bl.addStretch(1)
+        self.b_detalhes = QToolButton()
+        self.b_detalhes.setObjectName("cmd_texto")
+        self.b_detalhes.setText(T("Detalhes"))
+        self.b_detalhes.setIcon(icone_mesa("detalhes"))
+        self.b_detalhes.setIconSize(QSize(16, 16))
+        self.b_detalhes.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.b_detalhes.setCheckable(True)
+        self.b_detalhes.setToolTip(T("Mostrar ou esconder o painel de detalhes (Alt+Shift+P)"))
+        self.b_detalhes.clicked.connect(lambda _=False: self._alternar_detalhes())
+        bl.addWidget(self.b_detalhes)
+        bl.addSpacing(10)
         self.grupo_janelas = QButtonGroup(self)
         dicas = (T("Uma janela"), T("Duas janelas lado a lado"), T("Três janelas (uma grande e duas menores)"),
                  T("Quatro janelas em grade"))
@@ -3635,59 +4180,64 @@ class Biblioteca(QWidget):
             b.setCheckable(True)
             b.setObjectName("segmento_esq" if n == 1 else "segmento_dir" if n == 4 else "segmento_meio")
             self.grupo_janelas.addButton(b, n)
-            barra.addWidget(b)
+            bl.addWidget(b)
         self.grupo_janelas.idClicked.connect(self.definir_janelas)
-        barra.addSpacing(14)
-        self.botoes = {}
-        for chave, texto, dica, funcao in (
-                ("nova", T("Nova pasta"), "Ctrl+Shift+N", self.nova_pasta),
-                ("recortar", T("Recortar"), "Ctrl+X", self.recortar),
-                ("copiar", T("Copiar"), "Ctrl+C", self.copiar),
-                ("colar", T("Colar"), "Ctrl+V", self.colar),
-                ("renomear", T("Renomear"), "F2", self.renomear_selecionado),
-                ("excluir", T("Excluir"), "Del", self.excluir),
-                ("desfazer", T("Desfazer"), "Ctrl+Z", self.desfazer)):
-            b = QToolButton()
-            b.setText(texto)
-            b.setObjectName("ferramenta")
-            b.setToolTip(f"{texto}  ({dica})")
-            b.clicked.connect(lambda _=False, f=funcao: f())
-            self.botoes[chave] = b
-            barra.addWidget(b)
-            barra.addSpacing(4)
-        barra.addStretch(1)
-        b = QToolButton()
-        b.setText(T("Atualizar"))
-        b.setObjectName("ferramenta")
-        b.setToolTip(f"{T('Atualizar')}  (F5)")
-        b.clicked.connect(self.atualizar)
-        barra.addWidget(b)
-        meio.addLayout(barra)
+        self._barra_topo.addWidget(barra)
 
         self.area = QWidget()
         self.area_lay = QVBoxLayout(self.area)
         self.area_lay.setContentsMargins(0, 0, 0, 0)
-        meio.addWidget(self.area, 1)
+        mv.addWidget(self.area, 1)
         self.aviso = Aviso(self.desfazer)
-        meio.addWidget(self.aviso)
-        dica = QLabel(T("Duplo clique: abrir   ·   Botão direito: mais opções   ·   Arraste pra mover (Ctrl copia)   ·   "
-                        "F6: próxima janela"))
-        dica.setObjectName("fraco")
-        meio.addWidget(dica)
-        lay.addLayout(meio, 1)
+        mv.addWidget(self.aviso)
 
-        # --- detalhes ---
-        det = QFrame()
-        det.setObjectName("cartao")
-        det.setFixedWidth(280)
-        v = QVBoxLayout(det)
-        v.setContentsMargins(12, 12, 12, 12)
-        v.setSpacing(8)
-        titulo = QLabel(T("Detalhes"))
-        titulo.setObjectName("titulo")
-        v.addWidget(titulo)
+        rodape = QFrame()
+        rodape.setObjectName("rodape_bib")
+        rl = QHBoxLayout(rodape)
+        rl.setContentsMargins(6, 4, 6, 4)
+        rl.setSpacing(0)
+        self.lb_status = QLabel("")
+        self.lb_status.setObjectName("fraco")
+        self.lb_status.setTextFormat(Qt.TextFormat.RichText)
+        rl.addWidget(self.lb_status, 1)
+        self.grupo_modo = QButtonGroup(self)
+        for i, (texto, dica) in enumerate(((T("Miniaturas"), T("Mostrar como miniaturas")),
+                                           (T("Lista"), T("Mostrar como lista")))):
+            b = QToolButton()
+            b.setText(texto)
+            b.setToolTip(dica)
+            b.setCheckable(True)
+            b.setObjectName("segmento_esq" if i == 0 else "segmento_dir")
+            self.grupo_modo.addButton(b, i)
+            rl.addWidget(b)
+        self.grupo_modo.idClicked.connect(self._modo_escolhido)
+        rl.addSpacing(12)
+        self.sl_tam = QSlider(Qt.Orientation.Horizontal)
+        self.sl_tam.setRange(48, 256)
+        self.sl_tam.setSingleStep(16)
+        self.sl_tam.setPageStep(32)
+        self.sl_tam.setFixedWidth(120)
+        self.sl_tam.setToolTip(T("Tamanho das miniaturas (Ctrl + roda do mouse)"))
+        self.sl_tam.valueChanged.connect(self._tamanho_escolhido)
+        rl.addWidget(self.sl_tam)
+        mv.addWidget(rodape)
+        self.div_detalhes = QSplitter(Qt.Orientation.Horizontal)
+        self.div_detalhes.setChildrenCollapsible(False)
+        self.div_detalhes.setHandleWidth(6)
+        self.div_detalhes.addWidget(meio)
+        lay.addWidget(self.div_detalhes, 1)
+
+        # --- detalhes (direita) ---
+        self.det = QFrame()
+        self.det.setObjectName("detalhes_bib")
+        self.det.setMinimumWidth(240)
+        self.det.setMaximumWidth(620)
+        v = QVBoxLayout(self.det)
+        v.setContentsMargins(16, 16, 16, 14)
+        v.setSpacing(10)
         self.det_img = QLabel()
-        self.det_img.setFixedSize(254, 254)
+        self.det_img.setMinimumSize(200, 180)
+        self.det_img.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.det_img.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.det_img.setObjectName("previa")
         v.addWidget(self.det_img)
@@ -3695,6 +4245,16 @@ class Biblioteca(QWidget):
         self.det_nome.setObjectName("nome")
         self.det_nome.setWordWrap(True)
         v.addWidget(self.det_nome)
+        chips = QHBoxLayout()
+        chips.setSpacing(6)
+        self.det_chip1 = QLabel("")
+        self.det_chip1.setObjectName("chip_destaque")
+        self.det_chip2 = QLabel("")
+        self.det_chip2.setObjectName("chip")
+        chips.addWidget(self.det_chip1)
+        chips.addWidget(self.det_chip2)
+        chips.addStretch(1)
+        v.addLayout(chips)
         self.det_pasta = QLabel("")
         self.det_pasta.setObjectName("fraco")
         self.det_pasta.setWordWrap(True)
@@ -3706,15 +4266,34 @@ class Biblioteca(QWidget):
         v.addStretch(1)
         self.det_b1 = QPushButton("")
         self.det_b1.setObjectName("principal")
+        self.det_b1.setMinimumHeight(38)
         self.det_b1.clicked.connect(lambda: self._acao_detalhe(1))
         v.addWidget(self.det_b1)
+        linha = QHBoxLayout()
+        linha.setSpacing(8)
         self.det_b2 = QPushButton("")
         self.det_b2.clicked.connect(lambda: self._acao_detalhe(2))
-        v.addWidget(self.det_b2)
+        linha.addWidget(self.det_b2)
+        self.det_fat = QPushButton(T("Abrir no fatiador"))
+        self.det_fat.clicked.connect(lambda: self._acao_detalhe(4))
+        linha.addWidget(self.det_fat)
+        v.addLayout(linha)
         self.det_b3 = QPushButton("")
+        self.det_b3.setObjectName("plano")
         self.det_b3.clicked.connect(lambda: self._acao_detalhe(3))
         v.addWidget(self.det_b3)
-        lay.addWidget(det)
+        self.div_detalhes.addWidget(self.det)
+        self.div_detalhes.setStretchFactor(0, 1)
+        self.div_detalhes.setStretchFactor(1, 0)
+        largura = self.pastas.cfg.value("biblioteca_detalhes_largura", 300, type=int)
+        self.div_detalhes.setSizes([1400, max(240, min(620, largura))])
+        self.div_detalhes.splitterMoved.connect(self._detalhes_redimensionado)
+        mostrar = self.pastas.cfg.value("biblioteca_detalhes", True, type=bool)
+        self.det.setVisible(mostrar)
+        self.b_detalhes.setChecked(mostrar)
+        s = QShortcut(QKeySequence("Alt+Shift+P"), self)
+        s.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        s.activated.connect(self._alternar_detalhes)
         self._mostrar_detalhes()
 
     def _atalhos(self):
@@ -3722,19 +4301,28 @@ class Biblioteca(QWidget):
                               ("F2", self.renomear_selecionado), ("Ctrl+Shift+N", self.nova_pasta),
                               ("Ctrl+D", self.duplicar), ("F5", self.atualizar), ("F6", self.proxima_janela),
                               ("Ctrl+T", lambda: self.ativo.nova_aba()),
-                              ("Ctrl+W", lambda: self.ativo.fechar_aba_atual())):
+                              ("Ctrl+W", lambda: self.ativo.fechar_aba_atual()),
+                              ("Alt+Left", lambda: self.ativo.historico_voltar()),
+                              ("Alt+Right", lambda: self.ativo.historico_avancar()),
+                              ("Alt+Up", lambda: self.ativo.voltar())):
             s = QShortcut(QKeySequence(tecla), self)
             s.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             s.activated.connect(funcao)
 
     def eventFilter(self, obj, ev):
-        # botão do meio numa pasta cadastrada = abrir na próxima janela
-        if (obj is self.lista_pastas.viewport() and ev.type() == QEvent.Type.MouseButtonRelease
-                and ev.button() == Qt.MouseButton.MiddleButton):
-            it = self.lista_pastas.itemAt(ev.position().toPoint())
-            if it is not None:
-                self._clique_pasta(it, outra=True)
-            return True
+        # botão do meio numa pasta da esquerda = abrir na próxima janela
+        if ev.type() == QEvent.Type.MouseButtonRelease and ev.button() == Qt.MouseButton.MiddleButton:
+            if obj is self.arvore.viewport():
+                it = self.arvore.itemAt(ev.position().toPoint())
+                if it is not None:
+                    self._abrir_caminho(it.data(0, Qt.ItemDataRole.UserRole), outra=True,
+                                        raiz_item=it.parent() is None)
+                return True
+            if obj is self.lista_favoritos.viewport():
+                it = self.lista_favoritos.itemAt(ev.position().toPoint())
+                if it is not None:
+                    self._abrir_caminho(it.data(Qt.ItemDataRole.UserRole), outra=True)
+                return True
         return super().eventFilter(obj, ev)
 
     # ================= janelas (1 a 4) =================
@@ -3747,7 +4335,9 @@ class Biblioteca(QWidget):
         p.adicionar_pedido.connect(lambda c: self.adicionar_pedido.emit(c))
         p.ativado.connect(self.ativar)
         p.local_mudou.connect(self._atualizar_marcas)
+        p.local_mudou.connect(lambda q=p: self._atualizar_status() if q is self.ativo else None)
         p.selecao_mudou.connect(lambda q=p: self._selecao_mudou(q))
+        self.pilha_topo.addWidget(p.cabecalho)
         p.hide()
         self.paineis.append(p)
         return p
@@ -3814,9 +4404,11 @@ class Biblioteca(QWidget):
         if painel is self.ativo or painel not in self.visiveis():
             return
         self.ativo = painel
+        self.pilha_topo.setCurrentWidget(painel.cabecalho)
         for p in self.paineis:
             p.definir_ativo(p is painel, self.n > 1)
         self._atualizar_marcas()
+        self.visual_mudou(painel)
         self._selecao_mudou(painel)
 
     def proxima_janela(self):
@@ -3876,50 +4468,318 @@ class Biblioteca(QWidget):
     def e_raiz(self, caminho):
         return bool(caminho) and any(mesmo_caminho(caminho, r) for r in self.pastas.lista)
 
+    def _item_arvore(self, caminho, nome=None):
+        it = QTreeWidgetItem([nome or nome_do_item(caminho)])
+        it.setData(0, Qt.ItemDataRole.UserRole, caminho)
+        it.setIcon(0, icone_mesa("pasta"))
+        it.setToolTip(0, caminho)
+        try:
+            with os.scandir(caminho) as entradas:
+                if any(e.is_dir() and not e.name.startswith(".") for e in entradas):
+                    it.addChild(QTreeWidgetItem(["…"]))   # marcador: as subpastas vêm ao abrir
+        except OSError:
+            pass
+        return it
+
+    def _arvore_expandiu(self, it):
+        if it.childCount() == 1 and it.child(0).data(0, Qt.ItemDataRole.UserRole) is None:
+            it.takeChild(0)
+            subs, _ = conteudo_da_pasta(it.data(0, Qt.ItemDataRole.UserRole))
+            for sub in subs:
+                it.addChild(self._item_arvore(sub))
+
     def _preencher_pastas(self):
-        self.lista_pastas.clear()
+        self.arvore.clear()
         if len(self.pastas.lista) > 1:
-            it = QListWidgetItem(T("Todas as pastas"))
-            it.setData(Qt.ItemDataRole.UserRole, None)
-            self.lista_pastas.addItem(it)
+            it = QTreeWidgetItem([T("Todas as pastas")])
+            it.setData(0, Qt.ItemDataRole.UserRole, None)
+            it.setIcon(0, icone_mesa("exibir"))
+            self.arvore.addTopLevelItem(it)
         for p in self.pastas.lista:
-            it = QListWidgetItem(nome_do_item(p))
-            it.setToolTip(p)
-            it.setData(Qt.ItemDataRole.UserRole, p)
-            self.lista_pastas.addItem(it)
+            self.arvore.addTopLevelItem(self._item_arvore(p))
+        self._preencher_favoritos()
         self._atualizar_marcas()
 
     def _atualizar_marcas(self):
         """O número ao lado da pasta mostra em qual janela ela está aberta; a da janela ativa fica marcada."""
         vis = self.visiveis()
-        raiz_ativa = self.ativo.raiz_de(self.ativo.atual) if (self.ativo and self.ativo.atual) else None
-        for linha in range(self.lista_pastas.count()):
-            it = self.lista_pastas.item(linha)
-            raiz = it.data(Qt.ItemDataRole.UserRole)
+        ativa = self.ativo.atual if (self.ativo and not self.ativo._especial) else "?"
+        atual_item = None
+        for linha in range(self.arvore.topLevelItemCount()):
+            it = self.arvore.topLevelItem(linha)
+            raiz = it.data(0, Qt.ItemDataRole.UserRole)
             nome = nome_do_item(raiz) if raiz else T("Todas as pastas")
-            nums = [i for i, p in enumerate(vis)
-                    if (raiz is None and p.atual is None) or (raiz and p.atual and dentro_de(p.atual, raiz))]
-            it.setText(nome + ("   " + " ".join(NUMEROS_PAINEL[i] for i in nums) if self.n > 1 and nums else ""))
-            if self.ativo and ((raiz is None and self.ativo.atual is None) or (raiz and raiz == raiz_ativa)):
-                self.lista_pastas.setCurrentRow(linha)
+            nums = [i for i, p in enumerate(vis) if not p._especial and
+                    ((raiz is None and p.atual is None) or (raiz and p.atual and dentro_de(p.atual, raiz)))]
+            it.setText(0, nome + ("   " + " ".join(NUMEROS_PAINEL[i] for i in nums) if self.n > 1 and nums else ""))
+            if ativa != "?" and ((raiz is None and ativa is None) or (raiz and ativa and dentro_de(ativa, raiz))):
+                atual_item = it
+                # desce na árvore até a pasta aberta, se ela já estiver carregada
+                while ativa and raiz and not mesmo_caminho(atual_item.data(0, Qt.ItemDataRole.UserRole), ativa):
+                    prox = None
+                    for k in range(atual_item.childCount()):
+                        filho = atual_item.child(k)
+                        c = filho.data(0, Qt.ItemDataRole.UserRole)
+                        if c and dentro_de(ativa, c):
+                            prox = filho
+                            break
+                    if prox is None:
+                        break
+                    atual_item = prox
+        self.arvore.blockSignals(True)
+        if atual_item is not None:
+            self.arvore.setCurrentItem(atual_item)
+        else:
+            self.arvore.clearSelection()
+        self.arvore.blockSignals(False)
+        self.b_recentes.setProperty("ativo", bool(self.ativo and self.ativo._especial == "recentes"))
+        self.b_recentes.style().unpolish(self.b_recentes)
+        self.b_recentes.style().polish(self.b_recentes)
 
-    def _clique_pasta(self, it, outra=False):
+    def _painel_destino(self, outra):
+        """A janela onde abrir: a ativa, ou a próxima (Ctrl + clique / botão do meio)."""
         if self.ativo is None:
-            return
-        raiz = it.data(Qt.ItemDataRole.UserRole)
+            return None, False
         outra = outra or bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier)
         if not outra:
-            self.ativo.ir_para(raiz)
-            return
+            return self.ativo, False
         if self.n == 1:   # só uma janela: abre numa aba nova
-            self.ativo.ir_para(raiz, nova_aba=True)
-            return
+            return self.ativo, True
         vis = self.visiveis()
         alvo = vis[(vis.index(self.ativo) + 1) % self.n] if self.ativo in vis else vis[0]
         if self._maximizado is not None:
             self.maximizar(self._maximizado)
-        alvo.ir_para(raiz)
-        self.ativar(alvo)
+        return alvo, False
+
+    def _abrir_caminho(self, caminho, outra=False, raiz_item=False):
+        """Abre uma pasta da árvore ou dos Favoritos (None = Todas as pastas)."""
+        if caminho is not None and not os.path.isdir(caminho):
+            self.aviso.mostrar(T("A pasta “{n}” não existe mais.", n=nome_do_item(caminho)), segundos=4)
+            return
+        painel, nova_aba = self._painel_destino(outra)
+        if painel is None:
+            return
+        raiz = caminho if raiz_item else (painel.raiz_de(caminho) if caminho else None)
+        if caminho is not None and raiz is None:
+            self.aviso.mostrar(T("Essa pasta não está mais na biblioteca."), segundos=4)
+            return
+        if painel._raiz is not None and not raiz_item and raiz is not None and painel._raiz == raiz:
+            raiz = painel._raiz
+        painel.abrir_local(raiz, caminho, nova_aba)
+        self.ativar(painel)
+
+    def _clique_recentes(self):
+        painel, nova_aba = self._painel_destino(False)
+        if painel is not None:
+            painel.mostrar_recentes(nova_aba)
+            self.ativar(painel)
+
+    def recentes(self):
+        try:
+            lista = json.loads(str(self.pastas.cfg.value("recentes", "") or "[]"))
+        except (ValueError, TypeError):
+            lista = []
+        return [c for c in lista if isinstance(c, str)]
+
+    def anotar_recentes(self, caminhos):
+        """Chamado quando modelos são abertos: entram no topo da lista de Recentes."""
+        lista = [c for c in self.recentes() if not any(mesmo_caminho(c, n) for n in caminhos)]
+        lista = [os.path.normpath(c) for c in caminhos if os.path.isfile(c)] + lista
+        self.pastas.cfg.setValue("recentes", json.dumps(lista[:40]))
+        for p in self.visiveis():
+            if p._especial == "recentes" and p._ultimo is not None:
+                p.carregar()
+
+    # ---- favoritos ----
+    def favoritos(self):
+        try:
+            lista = json.loads(str(self.pastas.cfg.value("favoritos", "") or "[]"))
+        except (ValueError, TypeError):
+            lista = []
+        return [c for c in lista if isinstance(c, str)]
+
+    def e_favorito(self, caminho):
+        return any(mesmo_caminho(caminho, f) for f in self.favoritos())
+
+    def alternar_favorito(self, caminho):
+        favs = self.favoritos()
+        if self.e_favorito(caminho):
+            favs = [f for f in favs if not mesmo_caminho(f, caminho)]
+        else:
+            favs.append(os.path.normpath(caminho))
+        self.pastas.cfg.setValue("favoritos", json.dumps(favs))
+        self._preencher_favoritos()
+
+    def _preencher_favoritos(self):
+        self.lista_favoritos.clear()
+        for f in self.favoritos():
+            it = QListWidgetItem(icone_mesa("estrela"), nome_do_item(f))
+            it.setData(Qt.ItemDataRole.UserRole, f)
+            it.setToolTip(f)
+            if not os.path.isdir(f):
+                it.setForeground(QColor("#6b7178"))
+            self.lista_favoritos.addItem(it)
+        n = self.lista_favoritos.count()
+        self.lista_favoritos.setFixedHeight(max(1, n) * 32 + 4)
+        self.lista_favoritos.setVisible(n > 0)
+        self.lb_sem_favoritos.setVisible(n == 0)
+
+    def _menu_favorito(self, pos):
+        it = self.lista_favoritos.itemAt(pos)
+        if it is None:
+            return
+        caminho = it.data(Qt.ItemDataRole.UserRole)
+        menu = QMenu(self)
+        a_abrir = menu.addAction(T("Abrir"))
+        a_aba = menu.addAction(T("Abrir em nova aba"))
+        menu.addSeparator()
+        a_tirar = menu.addAction(icone_mesa("estrela"), T("Remover dos Favoritos"))
+        escolha = menu.exec(QCursor.pos())
+        if escolha is a_abrir:
+            self._abrir_caminho(caminho)
+        elif escolha is a_aba and os.path.isdir(caminho):
+            self.ativo.abrir_local(self.ativo.raiz_de(caminho), caminho, True)
+        elif escolha is a_tirar:
+            self.alternar_favorito(caminho)
+
+    def _menu_arvore(self, pos):
+        it = self.arvore.itemAt(pos)
+        if it is None:
+            return
+        caminho = it.data(0, Qt.ItemDataRole.UserRole)
+        raiz_item = it.parent() is None
+        menu = QMenu(self)
+        a_abrir = menu.addAction(T("Abrir"))
+        a_aba = menu.addAction(T("Abrir em nova aba"))
+        a_outra = menu.addAction(T("Abrir na próxima janela")) if self.n > 1 else None
+        a_fav = a_tirar = a_explorer = None
+        if caminho:
+            menu.addSeparator()
+            a_fav = menu.addAction(icone_mesa("estrela"), T("Remover dos Favoritos") if self.e_favorito(caminho)
+                                   else T("Fixar em Favoritos"))
+            if sys.platform == "win32":
+                a_explorer = menu.addAction(T("Mostrar no Explorer"))
+            if raiz_item:
+                menu.addSeparator()
+                a_tirar = menu.addAction(T("Remover da biblioteca"))
+        escolha = menu.exec(QCursor.pos())
+        if escolha is None:
+            return
+        if escolha is a_abrir:
+            self._abrir_caminho(caminho, raiz_item=raiz_item)
+        elif escolha is a_aba:
+            raiz = caminho if raiz_item else self.ativo.raiz_de(caminho)
+            self.ativo.abrir_local(raiz, caminho, True)
+        elif a_outra is not None and escolha is a_outra:
+            self._abrir_caminho(caminho, outra=True, raiz_item=raiz_item)
+        elif a_fav is not None and escolha is a_fav:
+            self.alternar_favorito(caminho)
+        elif a_explorer is not None and escolha is a_explorer:
+            abrir_no_explorer(caminho)
+        elif a_tirar is not None and escolha is a_tirar:
+            self.pastas.remover(caminho)
+
+    # ---- rodapé: quantidade, modo e tamanho da janela ativa ----
+    def visual_mudou(self, painel):
+        if painel is not self.ativo or not hasattr(self, "grupo_modo"):
+            return
+        self.grupo_modo.button(painel.grupo_modo.checkedId()).setChecked(True)
+        self.sl_tam.blockSignals(True)
+        self.sl_tam.setValue(painel.sl_tam.value())
+        self.sl_tam.blockSignals(False)
+
+    def _modo_escolhido(self, i):
+        if self.ativo:
+            self.ativo.grupo_modo.button(i).setChecked(True)
+            self.ativo._aplicar_visual()
+
+    def _tamanho_escolhido(self, valor):
+        if self.ativo:
+            self.ativo.sl_tam.setValue(valor)
+
+    def _atualizar_status(self):
+        p = self.ativo
+        if p is None or not hasattr(self, "lb_status"):
+            return
+        qtd = p.lista.count()
+        sel = p.lista.selectedItems()
+        texto = T("{n} itens", n=num(qtd, 0)) if qtd != 1 else T("1 item")
+        if sel:
+            total = 0
+            for i in sel:
+                c = i.data(Qt.ItemDataRole.UserRole)
+                if c and i.data(PAPEL_TIPO) == "modelo":
+                    try:
+                        total += os.path.getsize(c)
+                    except OSError:
+                        pass
+            extra = T("{n} selecionados", n=num(len(sel), 0)) if len(sel) > 1 else T("1 selecionado")
+            if total:
+                extra += f" · {num(total / (1024 * 1024), 1)} MB"
+            texto += f"   <span style='color:{COR_DESTAQUE}'>{extra}</span>"
+        self.lb_status.setText(texto)
+
+    def _preparar_menu_ordenar(self):
+        m = self.menu_ordenar
+        m.clear()
+        if self.ativo is None:
+            return
+        campo, desc = self.ativo.ordem
+        grupo = QActionGroup(m)
+        for chave, texto in (("nome", T("Nome")), ("data", T("Data de modificação")),
+                             ("tamanho", T("Tamanho")), ("tipo", T("Tipo"))):
+            a = m.addAction(texto, lambda k=chave: self._ordenar_por(k, None))
+            a.setCheckable(True)
+            a.setChecked(campo == chave)
+            grupo.addAction(a)
+        m.addSeparator()
+        grupo2 = QActionGroup(m)
+        for valor, texto in ((False, T("Crescente")), (True, T("Decrescente"))):
+            a = m.addAction(texto, lambda v=valor: self._ordenar_por(None, v))
+            a.setCheckable(True)
+            a.setChecked(desc == valor)
+            grupo2.addAction(a)
+
+    def _ordenar_por(self, campo, desc):
+        p = self.ativo
+        if p is None:
+            return
+        c, d = p.ordem
+        p.ordem = (campo or c, d if desc is None else desc)
+        p.carregar()
+        self.salvar_estado_depois()
+
+    def _preparar_menu_exibir(self):
+        m = self.menu_exibir
+        m.clear()
+        if self.ativo is None:
+            return
+        grupo = QActionGroup(m)
+        for i, texto in ((0, T("Miniaturas")), (1, T("Lista"))):
+            a = m.addAction(texto, lambda k=i: (self.grupo_modo.button(k).setChecked(True), self._modo_escolhido(k)))
+            a.setCheckable(True)
+            a.setChecked(self.ativo.grupo_modo.checkedId() == i)
+            grupo.addAction(a)
+        m.addSeparator()
+        a = m.addAction(T("Painel de detalhes"), self._alternar_detalhes)
+        a.setCheckable(True)
+        a.setChecked(self.det.isVisible())
+
+    def _alternar_detalhes(self):
+        mostrar = not self.det.isVisible()
+        self.det.setVisible(mostrar)
+        self.b_detalhes.setChecked(mostrar)
+        self.pastas.cfg.setValue("biblioteca_detalhes", mostrar)
+        if mostrar:
+            self._timer_detalhes.start()
+
+    def _detalhes_redimensionado(self, *_):
+        if self.det.isVisible():
+            self.pastas.cfg.setValue("biblioteca_detalhes_largura", self.det.width())
+            self._timer_detalhes.start()   # refaz a prévia no tamanho novo
+
+    def _tam_previa(self):
+        return max(160, min(self.det.width() - 40, 560))
 
     def _pastas_mudaram(self):
         self._preencher_pastas()
@@ -3938,8 +4798,10 @@ class Biblioteca(QWidget):
             self.pastas.adicionar(pasta)
 
     def remover_pasta(self):
-        it = self.lista_pastas.currentItem()
-        p = it.data(Qt.ItemDataRole.UserRole) if it else None
+        it = self.arvore.currentItem()
+        while it is not None and it.parent() is not None:
+            it = it.parent()
+        p = it.data(0, Qt.ItemDataRole.UserRole) if it else None
         if p:
             self.pastas.remover(p)
 
@@ -4050,6 +4912,7 @@ class Biblioteca(QWidget):
             add("aba", T("Abrir em nova aba"))
             if self.n > 1:
                 add("outra", T("Abrir na próxima janela"))
+            add("favorito", T("Remover dos Favoritos") if self.e_favorito(pastas[0]) else T("Fixar em Favoritos"))
             menu.addSeparator()
             add("abrir_todos", T("Abrir todos juntos"))
             add("add_todos", T("Adicionar todos à mesa"))
@@ -4101,6 +4964,8 @@ class Biblioteca(QWidget):
                 (self.abrir_pedido if chave == "abrir_todos" else self.adicionar_pedido).emit(todos)
         elif chave == "fatiador":
             abrir_no_fatiador(self, modelos)
+        elif chave == "favorito":
+            self.alternar_favorito(pastas[0])
         elif chave == "extrair":
             self.extrair(modelos[0])
         elif chave == "recortar":
@@ -4483,6 +5348,7 @@ class Biblioteca(QWidget):
         if painel is self.ativo:
             self._timer_detalhes.start()
             self._atualizar_botoes()
+            self._atualizar_status()
 
     def _itens_selecionados(self):
         if self.ativo is None:
@@ -4502,6 +5368,8 @@ class Biblioteca(QWidget):
             todos = self._modelos_de(alvo)
             if botao in (1, 2) and todos and _confirmar_muitos(self, len(todos)):
                 (self.abrir_pedido if botao == 1 else self.adicionar_pedido).emit(todos)
+            elif botao == 4 and todos:
+                abrir_no_fatiador(self, todos)
         elif tipo == "pasta":
             if botao == 1:
                 self.ativo.entrar(alvo)
@@ -4509,20 +5377,28 @@ class Biblioteca(QWidget):
                 modelos = modelos_dentro(alvo)
                 if modelos and _confirmar_muitos(self, len(modelos)):
                     self.adicionar_pedido.emit(modelos)
-            else:
+            elif botao == 3:
                 abrir_no_explorer(alvo)
         else:
             if botao == 1:
                 self.abrir_pedido.emit([alvo])
             elif botao == 2:
                 self.adicionar_pedido.emit([alvo])
+            elif botao == 4:
+                abrir_no_fatiador(self, [alvo])
             else:
                 mostrar_na_pasta(alvo)
+
+    @staticmethod
+    def _vai_pro_fatiador(caminhos):
+        return (sys.platform == "win32" and bool(caminhos)
+                and all(c.lower().endswith(FORMATOS_FATIADOR) for c in caminhos))
 
     def _mostrar_detalhes(self):
         itens = self._itens_selecionados()
         self._detalhe_exemplos = set()
-        b3_visivel = sys.platform == "win32"
+        no_windows = sys.platform == "win32"
+        self.det_b3.setVisible(no_windows)
         if not itens:
             self._detalhe = None
             for b in (self.det_b1, self.det_b2, self.det_b3):
@@ -4530,15 +5406,28 @@ class Biblioteca(QWidget):
             self.det_b1.setText(T("Abrir"))
             self.det_b2.setText(T("Adicionar à mesa"))
             self.det_b3.setText(T("Mostrar na pasta"))
-            self.det_b3.setVisible(b3_visivel)
+            self.det_fat.hide()
             self.det_img.setPixmap(QPixmap())
             self.det_img.setText(T("Selecione um modelo\npara ver os detalhes"))
-            for lb in (self.det_nome, self.det_pasta, self.det_info):
+            for lb in (self.det_nome, self.det_pasta, self.det_info, self.det_chip1, self.det_chip2):
                 lb.setText("")
+            self.det_chip1.hide()
+            self.det_chip2.hide()
             return
-        for b in (self.det_b1, self.det_b2, self.det_b3):
+        for b in (self.det_b1, self.det_b2, self.det_b3, self.det_fat):
             b.setEnabled(True)
-        linhas = []
+
+        def linhas_html(pares):
+            return ("<table cellspacing='0' cellpadding='3' width='100%'>" + "".join(
+                f"<tr><td style='color:#8a9097; padding-right:12px'>{a}</td><td>{b}</td></tr>" for a, b in pares)
+                + "</table>")
+
+        def chips(a, b):
+            self.det_chip1.setText(a)
+            self.det_chip2.setText(b)
+            self.det_chip1.setVisible(bool(a))
+            self.det_chip2.setVisible(bool(b))
+
         if len(itens) > 1:   # vários selecionados
             caminhos = [c for _t, c in itens]
             self._detalhe = ("varios", caminhos)
@@ -4559,67 +5448,101 @@ class Biblioteca(QWidget):
                 exemplos.extend(ex[:max(0, 4 - len(exemplos))])
             self._detalhe_exemplos = set(exemplos)
             self.det_img.setText("")
-            self.det_img.setPixmap(pixmap_pasta([self._png(e) for e in exemplos[:4]], 246))
+            self.det_img.setPixmap(pixmap_pasta([self._png(e) for e in exemplos[:4]], self._tam_previa()))
             self.det_nome.setText(T("{n} itens selecionados", n=num(len(itens), 0)))
+            chips("", f"{num(total / (1024 * 1024), 1)} MB")
             self.det_pasta.setText("")
+            pares = []
             if modelos:
-                linhas.append(f"<b>{T('Modelos 3D')}:</b> {num(len(modelos), 0)}")
+                pares.append((T("Modelos 3D"), num(len(modelos), 0)))
             if pastas:
-                linhas.append(f"<b>{T('Pastas')}:</b> {num(len(pastas), 0)}"
-                              + (f" ({T('com {n} modelos', n=num(dentro, 0))})" if dentro else ""))
-            linhas.append(f"<b>{T('Tamanho total')}:</b> {num(total / (1024 * 1024), 1)} MB")
-            self.det_info.setText("<br>".join(linhas))
+                pares.append((T("Pastas"), num(len(pastas), 0)
+                              + (f" ({T('com {n} modelos', n=num(dentro, 0))})" if dentro else "")))
+            self.det_info.setText(linhas_html(pares))
             self.det_b1.setText(T("Abrir juntos"))
             self.det_b2.setText(T("Adicionar à mesa"))
+            self.det_fat.setVisible(not pastas and self._vai_pro_fatiador(modelos))
             self.det_b3.setVisible(False)
             return
         tipo, caminho = itens[0]
         self._detalhe = (tipo, caminho)
-        self.det_b3.setVisible(b3_visivel)
         self.det_nome.setText(nome_do_item(caminho))
-        self.det_pasta.setText(os.path.dirname(caminho))
+        raiz = self.ativo.raiz_de(caminho) if self.ativo else None
+        pasta = os.path.dirname(caminho)
+        if raiz and dentro_de(pasta, raiz):
+            rel = os.path.relpath(pasta, os.path.dirname(raiz))
+            self.det_pasta.setText(rel.replace(os.sep, "  ›  "))
+        else:
+            self.det_pasta.setText(pasta)
+        self.det_pasta.setToolTip(pasta)
         if tipo == "pasta":
             self.det_b1.setText(T("Entrar na pasta"))
             self.det_b2.setText(T("Adicionar todos à mesa"))
             self.det_b3.setText(T("Mostrar no Explorer"))
+            self.det_fat.hide()
             qtd, exemplos, total, subs = resumo_da_pasta(caminho)
             self._detalhe_exemplos = set(exemplos)
             self.det_img.setText("")
-            self.det_img.setPixmap(pixmap_pasta([self._png(e) for e in exemplos], 246))
-            linhas.append(f"<b>{T('Modelos 3D')}:</b> {num(qtd, 0)}")
-            linhas.append(f"<b>{T('Subpastas')}:</b> {num(subs, 0)}")
-            linhas.append(f"<b>{T('Tamanho total')}:</b> {num(total / (1024 * 1024), 1)} MB")
-            self.det_info.setText("<br>".join(linhas))
+            self.det_img.setPixmap(pixmap_pasta([self._png(e) for e in exemplos], self._tam_previa()))
+            chips(T("Pasta"), f"{num(total / (1024 * 1024), 1)} MB")
+            self.det_info.setText(linhas_html([(T("Modelos 3D"), num(qtd, 0)), (T("Subpastas"), num(subs, 0))]))
             return
         self.det_b1.setText(T("Abrir"))
         self.det_b2.setText(T("Adicionar à mesa"))
         self.det_b3.setText(T("Mostrar na pasta"))
+        self.det_fat.setVisible(self._vai_pro_fatiador([caminho]))
         self._detalhe_exemplos = {caminho}
         png = self._png(caminho)
         if png:
             self.det_img.setText("")
-            self.det_img.setPixmap(QPixmap(png).scaled(246, 246, Qt.AspectRatioMode.KeepAspectRatio,
+            self.det_img.setPixmap(QPixmap(png).scaled(self._tam_previa(), self._tam_previa(), Qt.AspectRatioMode.KeepAspectRatio,
                                                        Qt.TransformationMode.SmoothTransformation))
         else:
             self.det_img.setPixmap(QPixmap())
             self.det_img.setText(T("Gerando miniatura…"))
+        ext = os.path.splitext(caminho)[1].lstrip(".").upper()
+        tamanho = ""
+        pares = []
+        try:
+            st = os.stat(caminho)
+            tamanho = f"{num(st.st_size / (1024 * 1024), 2)} MB"
+        except OSError:
+            st = None
+        chips(ext, tamanho)
         info = self.mini.info(caminho)
         if info:
             d = info.get("dim", [0, 0, 0])
-            linhas.append(f"<b>{T('Dimensões')}:</b> {num(d[0])} × {num(d[1])} × {num(d[2])} mm")
-            linhas.append(f"<b>{T('Triângulos')}:</b> {num(info.get('tri', 0), 0)}")
+            pares.append((T("Dimensões"), f"{num(d[0])} × {num(d[1])} × {num(d[2])} mm"))
+            pares.append((T("Triângulos"), num(info.get("tri", 0), 0)))
         if caminho.lower().endswith(".zip"):
             try:
-                linhas.append(f"<b>{T('Modelos 3D no arquivo')}:</b> {len(modelos_no_zip(caminho))}")
+                pares.append((T("Modelos 3D no arquivo"), str(len(modelos_no_zip(caminho)))))
             except Exception:
-                linhas.append(f"<b>{T('arquivo .zip ilegível')}</b>")
-        try:
-            st = os.stat(caminho)
-            linhas.append(f"<b>{T('Tamanho')}:</b> {num(st.st_size / (1024 * 1024), 2)} MB")
-            linhas.append(f"<b>{T('Modificado em')}:</b> {data_hora(st.st_mtime)}")
-        except OSError:
-            pass
-        self.det_info.setText("<br>".join(linhas))
+                pares.append((T("arquivo .zip ilegível"), ""))
+        if st is not None:
+            pares.append((T("Modificado em"), data_hora(st.st_mtime)))
+        self.det_info.setText(linhas_html(pares))
+
+
+class ListaArrastavel(QListWidget):
+    """Lista da biblioteca rápida: os modelos podem ser arrastados direto para a mesa."""
+
+    def __init__(self):
+        super().__init__()
+        self.setDragEnabled(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
+
+    def mimeTypes(self):
+        return ["text/uri-list"]
+
+    def mimeData(self, itens):
+        md = QMimeData()
+        md.setUrls([QUrl.fromLocalFile(i.data(Qt.ItemDataRole.UserRole)) for i in itens
+                    if i.data(Qt.ItemDataRole.UserRole) and i.data(PAPEL_TIPO) == "modelo"])
+        return md
+
+    def supportedDropActions(self):
+        return Qt.DropAction.CopyAction
 
 
 class BibliotecaLateral(QWidget, NavegadorPastas):
@@ -4674,8 +5597,14 @@ class BibliotecaLateral(QWidget, NavegadorPastas):
         vazio.setAlignment(Qt.AlignmentFlag.AlignCenter)
         vazio.setObjectName("fraco")
         self.pilha.addWidget(vazio)
-        self.lista = QListWidget()
-        self.lista.setIconSize(QSize(48, 48))
+        self.lista = ListaArrastavel()
+        self.lista.setObjectName("grade")
+        self.lista.setViewMode(QListView.ViewMode.IconMode)
+        self.lista.setMovement(QListView.Movement.Static)
+        self.lista.setResizeMode(QListView.ResizeMode.Adjust)
+        self.lista.setWordWrap(True)
+        self.lista.setIconSize(QSize(92, 92))
+        self.lista.setGridSize(QSize(136, 140))
         self.lista.setUniformItemSizes(True)
         self.lista.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.lista.itemDoubleClicked.connect(self._duplo_clique)
@@ -4686,7 +5615,7 @@ class BibliotecaLateral(QWidget, NavegadorPastas):
         self.lb_qtd = QLabel("")
         self.lb_qtd.setObjectName("fraco")
         v.addWidget(self.lb_qtd)
-        dica = QLabel(T("Duplo clique: abrir   ·   Botão direito: mais opções"))
+        dica = QLabel(T("Dois cliques ou arraste para a mesa   ·   Botão direito: mais opções"))
         dica.setObjectName("fraco")
         dica.setWordWrap(True)
         v.addWidget(dica)
@@ -4784,30 +5713,12 @@ class Janela(QMainWindow):
         self.pastas = Pastas(self.cfg)
         self.miniaturas = Miniaturas(lambda: self.visor.cor)
 
-        # página Visualizador
-        lateral = QWidget()
-        lateral.setObjectName("lateral")
-        lateral.setFixedWidth(340)
-        v = QVBoxLayout(lateral)
-        v.setContentsMargins(12, 12, 12, 8)
-        v.setSpacing(10)
-        v.addWidget(self._montar_arquivo())
+        # página Visualizador: mesa à esquerda, painel e trilho de ícones à direita
+        self._controles_cena, self._controles_objeto = [], []
         self.bib_lateral = BibliotecaLateral(self.pastas, self.miniaturas)
         self.bib_lateral.abrir_pedido.connect(lambda c: self.abrir(c, substituir=True, trocar_pagina=False))
         self.bib_lateral.adicionar_pedido.connect(lambda c: self.abrir(c, substituir=False, trocar_pagina=False))
-        self.abas = QTabWidget()
-        self.abas.addTab(self.bib_lateral, T("Biblioteca"))
-        self.abas.addTab(self._rolavel(self._montar_aba_objeto()), T("Objeto"))
-        self.abas.addTab(self._rolavel(self._montar_aba_configuracoes()), T("Configurações"))
-        self.abas.setCurrentIndex(1)
-        self.abas.currentChanged.connect(lambda i: self.bib_lateral.mostrar() if i == 0 else None)
-        v.addWidget(self.abas, 1)
-        rodape = QLabel(f"<a href='#' style='color:gray;text-decoration:none'>{nome_app()} {VERSAO} · {AUTOR}</a>")
-        rodape.setObjectName("fraco")
-        rodape.setToolTip(T("Sobre o {nome}", nome=nome_app()))
-        rodape.linkActivated.connect(lambda _l: self.mostrar_sobre())
-        rodape.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        v.addWidget(rodape)
+        lateral = self._montar_lateral()
         pag_vis = QWidget()
         lay = QHBoxLayout(pag_vis)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -4828,9 +5739,46 @@ class Janela(QMainWindow):
         topo.setObjectName("topo")
         lt = QHBoxLayout(topo)
         lt.setContentsMargins(14, 6, 14, 6)
+        esquerda = QWidget()
+        le = QHBoxLayout(esquerda)
+        le.setContentsMargins(0, 0, 0, 0)
+        le.setSpacing(2)
         nome = QLabel(nome_app())
         nome.setObjectName("titulo")
-        lt.addWidget(nome)
+        le.addWidget(nome)
+        le.addSpacing(10)
+        sep = QFrame()
+        sep.setObjectName("separador_mesa")
+        sep.setFixedSize(1, 20)
+        le.addWidget(sep)
+        le.addSpacing(6)
+
+        def cmd_topo(texto, icone, dica, funcao=None):
+            b = QToolButton()
+            b.setObjectName("topo_cmd")
+            b.setText(texto)
+            b.setIcon(icone_mesa(icone))
+            b.setIconSize(QSize(16, 16))
+            b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            b.setToolTip(dica)
+            if funcao:
+                b.clicked.connect(lambda _=False: funcao())
+            le.addWidget(b)
+            return b
+        cmd_topo(T("Abrir"), "pasta", T("Abrir modelos, substituindo os da mesa (Ctrl+O)"), self.abrir_dialogo)
+        cmd_topo(T("Adicionar à mesa"), "mais", T("Adicionar modelos à mesa, mantendo os atuais (Ctrl+I)"),
+                 self.importar_dialogo)
+        self.b_exportar = cmd_topo(T("Exportar"), "colar", T("Salvar a mesa em STL, 3MF, OBJ ou PLY"))
+        self.b_exportar.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(self.b_exportar)
+        for fmt, texto in FORMATOS_EXPORTAR.items():
+            a = menu.addAction(texto, lambda f=fmt: self.exportar(f))
+            if fmt == "stl":
+                a.setShortcut(QKeySequence("Ctrl+E"))
+                a.setShortcutVisibleInContextMenu(True)
+        self.b_exportar.setMenu(menu)
+        self._controles_cena.append(self.b_exportar)
+        lt.addWidget(esquerda)
         lt.addStretch(1)
         self.grupo_paginas = QButtonGroup(self)
         self.botoes_pagina = {}
@@ -4844,7 +5792,7 @@ class Janela(QMainWindow):
             lt.addWidget(b)
         lt.addStretch(1)
         espaco = QLabel("")
-        espaco.setFixedWidth(nome.sizeHint().width())
+        espaco.setFixedWidth(esquerda.sizeHint().width())
         lt.addWidget(espaco)
         self.botoes_pagina[self.PAG_VISUALIZADOR].setChecked(True)
 
@@ -4980,6 +5928,11 @@ class Janela(QMainWindow):
     @staticmethod
     def _rolavel(widget):
         r = QScrollArea()
+        # listas com nomes compridos não podem alargar o painel (cortava a direita)
+        for cmb in widget.findChildren(QComboBox):
+            cmb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            cmb.setMinimumContentsLength(6)
+            cmb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         r.setWidget(widget)
         r.setWidgetResizable(True)
         r.setFrameShape(QFrame.Shape.NoFrame)
@@ -5008,62 +5961,168 @@ class Janela(QMainWindow):
         lb.setFixedWidth(18)
         return lb
 
-    def _montar_arquivo(self):
+    # ---- painel da direita: trilho de ícones e as cinco abas ----
+    def _montar_lateral(self):
         caixa = QFrame()
-        caixa.setObjectName("cartao")
-        v = QVBoxLayout(caixa)
-        v.setContentsMargins(12, 10, 12, 12)
-        self.lb_nome = QLabel(T("Nenhum arquivo aberto"))
+        caixa.setObjectName("lateral")
+        h = QHBoxLayout(caixa)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(0)
+        painel = QWidget()
+        painel.setFixedWidth(330)
+        v = QVBoxLayout(painel)
+        v.setContentsMargins(14, 14, 12, 10)
+        v.setSpacing(2)
+        self.lb_secao = QLabel("")
+        self.lb_secao.setObjectName("secao_nav")
+        self.lb_secao.setContentsMargins(0, 0, 0, 0)
+        v.addWidget(self.lb_secao)
+        self.lb_nome = QLabel("")
         self.lb_nome.setObjectName("nome")
         self.lb_nome.setWordWrap(True)
         v.addWidget(self.lb_nome)
-        grade = QGridLayout()
-        b_abrir = QPushButton(T("Abrir…"))
-        b_abrir.setObjectName("principal")
-        b_abrir.setToolTip(T("Abrir modelos, substituindo os da mesa (Ctrl+O)"))
-        b_abrir.clicked.connect(self.abrir_dialogo)
-        b_imp = QPushButton(T("Importar…"))
-        b_imp.setToolTip(T("Adicionar modelos à mesa, mantendo os atuais (Ctrl+I)"))
-        b_imp.clicked.connect(self.importar_dialogo)
-        self.b_exportar = QPushButton(T("Exportar STL…"))
-        self.b_exportar.setToolTip(T("Salvar os objetos da mesa como STL (Ctrl+E)"))
-        self.b_exportar.clicked.connect(self.exportar)
-        grade.addWidget(b_abrir, 0, 0)
-        grade.addWidget(b_imp, 0, 1)
-        grade.addWidget(self.b_exportar, 1, 0, 1, 2)
-        v.addLayout(grade)
-        self._controles_cena = [self.b_exportar]
-        self._controles_objeto = []
+        self.lb_linha = QLabel("")
+        self.lb_linha.setObjectName("fraco")
+        self.lb_linha.setWordWrap(True)
+        v.addWidget(self.lb_linha)
+        v.addSpacing(8)
+        self.pilha_lateral = QStackedWidget()
+        abas = (("objeto", T("Objeto"), "cubo", self._montar_aba_objeto()),
+                ("pecas", T("Peças na mesa"), "camadas", self._montar_aba_pecas()),
+                ("biblioteca", T("Biblioteca rápida"), "pasta", self._montar_aba_biblioteca()),
+                ("aparencia", T("Aparência"), "paleta", self._montar_aba_aparencia()),
+                ("config", T("Configurações"), "engrenagem", self._montar_aba_configuracoes()))
+        self._abas_lateral = [a[0] for a in abas]
+        trilho = QFrame()
+        trilho.setObjectName("trilho")
+        trilho.setFixedWidth(58)
+        vt = QVBoxLayout(trilho)
+        vt.setContentsMargins(7, 12, 7, 12)
+        vt.setSpacing(6)
+        self.grupo_trilho = QButtonGroup(self)
+        for i, (chave, nome, icone, widget) in enumerate(abas):
+            self.pilha_lateral.addWidget(widget)
+            b = QToolButton()
+            b.setObjectName("trilho")
+            b.setCheckable(True)
+            b.setIcon(icone_mesa(icone))
+            b.setIconSize(QSize(22, 22))
+            b.setFixedSize(44, 44)
+            b.setToolTip(nome)
+            self.grupo_trilho.addButton(b, i)
+            if chave == "config":
+                vt.addStretch(1)
+            vt.addWidget(b)
+        self.grupo_trilho.idClicked.connect(self._ir_aba_lateral)
+        v.addWidget(self.pilha_lateral, 1)
+        h.addWidget(painel)
+        h.addWidget(trilho)
+        inicial = self.cfg.value("aba_lateral", "objeto")
+        self._ir_aba_lateral(self._abas_lateral.index(inicial) if inicial in self._abas_lateral else 0)
         return caixa
 
+    def _ir_aba_lateral(self, i):
+        self.pilha_lateral.setCurrentIndex(i)
+        self.grupo_trilho.button(i).setChecked(True)
+        chave = self._abas_lateral[i]
+        self.cfg.setValue("aba_lateral", chave)
+        if chave == "biblioteca":
+            self.bib_lateral.mostrar()
+        self._atualizar_cabecalho()
+
+    def _atualizar_cabecalho(self):
+        if not hasattr(self, "pilha_lateral") or not hasattr(self, "lista_objetos"):
+            return
+        aba = self._abas_lateral[self.pilha_lateral.currentIndex()]
+        pecas, m = self.cena.pecas, self.sel
+        nome_mesa = self.ed_nome_mesa.text().strip() if hasattr(self, "ed_nome_mesa") else ""
+        dica = ""
+        if aba == "objeto":
+            secao = T("Objeto")
+            nome = m.nome if m is not None else (T("Nenhum objeto selecionado") if pecas
+                                                  else T("Nenhum arquivo aberto"))
+            linha = (T("{i} de {n} peças na mesa", i=pecas.index(m) + 1, n=len(pecas))
+                     if (m is not None and len(pecas) > 1) else "")
+            dica = m.caminho if m is not None else ""
+        elif aba == "pecas":
+            secao = T("Peças na mesa")
+            nome = (T("Mesa vazia") if not pecas else T("1 peça") if len(pecas) == 1
+                    else T("{n} peças", n=len(pecas)))
+            linha = nome_mesa
+        elif aba == "biblioteca":
+            secao, nome, linha = T("Biblioteca rápida"), T("Seus modelos"), T("Dois cliques ou arraste para a mesa")
+        elif aba == "aparencia":
+            secao, nome, linha = T("Aparência"), T("Cores e mesa"), T("Vale para todos os modelos")
+        else:
+            secao, nome, linha = T("Configurações"), nome_app(), T("Versão {v}", v=VERSAO)
+        self.lb_secao.setText(secao.upper())
+        self.lb_nome.setText(nome)
+        self.lb_nome.setToolTip(dica)
+        self.lb_linha.setText(linha)
+        self.lb_linha.setVisible(bool(linha))
+
+    def _cartao(self, titulo, chave, aberto=True):
+        """Cartão com título que abre e fecha (lembra como ficou)."""
+        caixa = QFrame()
+        caixa.setObjectName("cartao_lateral")
+        v = QVBoxLayout(caixa)
+        v.setContentsMargins(12, 6, 12, 10)
+        v.setSpacing(6)
+        cab = QPushButton()
+        cab.setObjectName("cab_cartao")
+        cab.setFlat(True)
+        cab.setCursor(Qt.CursorShape.PointingHandCursor)
+        cab.setCheckable(True)
+        cab.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        corpo = QWidget()
+        cl = QVBoxLayout(corpo)
+        cl.setContentsMargins(0, 2, 0, 0)
+        cl.setSpacing(8)
+        aberto = self.cfg.value(f"cartao_{chave}", aberto, type=bool)
+
+        def mudar(sim):
+            corpo.setVisible(sim)
+            cab.setText(("▾   " if sim else "▸   ") + titulo)
+            self.cfg.setValue(f"cartao_{chave}", sim)
+        cab.toggled.connect(mudar)
+        cab.blockSignals(True)
+        cab.setChecked(aberto)
+        cab.blockSignals(False)
+        mudar(aberto)
+        v.addWidget(cab)
+        v.addWidget(corpo)
+        return caixa, cl
+
+    @staticmethod
+    def _pagina_com_rodape(conteudo, botoes):
+        """Conteúdo que rola, com os botões principais sempre visíveis embaixo."""
+        pagina = QWidget()
+        pv = QVBoxLayout(pagina)
+        pv.setContentsMargins(0, 0, 0, 0)
+        pv.setSpacing(8)
+        pv.addWidget(Janela._rolavel(conteudo), 1)
+        if botoes:
+            rod = QFrame()
+            rod.setObjectName("rodape_lateral")
+            rv = QVBoxLayout(rod)
+            rv.setContentsMargins(0, 10, 0, 0)
+            rv.setSpacing(8)
+            for b in botoes:
+                if isinstance(b, QHBoxLayout):
+                    rv.addLayout(b)
+                else:
+                    rv.addWidget(b)
+            pv.addWidget(rod)
+        return pagina
+
     def _montar_aba_objeto(self):
-        painel = QWidget()
-        v = QVBoxLayout(painel)
-        v.setContentsMargins(4, 10, 4, 4)
+        conteudo = QWidget()
+        v = QVBoxLayout(conteudo)
+        v.setContentsMargins(0, 0, 4, 4)
         v.setSpacing(10)
 
-        g = QGroupBox(T("Objetos na mesa"))
-        gv = QVBoxLayout(g)
-        self.lista_objetos = QListWidget()
-        self.lista_objetos.setFixedHeight(110)
-        self.lista_objetos.currentRowChanged.connect(self._mudou_selecao)
-        gv.addWidget(self.lista_objetos)
-        linha = QHBoxLayout()
-        b_rem = QPushButton(T("Remover"))
-        b_rem.setToolTip(T("Remover o objeto selecionado (Delete)"))
-        b_rem.clicked.connect(self.remover_objeto)
-        b_org = QPushButton(T("Organizar"))
-        b_org.setToolTip(T("Distribuir os objetos na mesa automaticamente"))
-        b_org.clicked.connect(self.organizar)
-        linha.addWidget(b_rem)
-        linha.addWidget(b_org)
-        gv.addLayout(linha)
-        self._controles_objeto.append(b_rem)
-        self._controles_cena.append(b_org)
-        v.addWidget(g)
-
-        g = QGroupBox(T("Posição"))
-        grade = QGridLayout(g)
+        caixa, c = self._cartao(T("Posição"), "posicao")
+        grade = QGridLayout()
         self.sb_pos = []
         for i in (0, 1):
             grade.addWidget(self._rotulo_eixo("XY"[i], i), 0, i * 2)
@@ -5073,16 +6132,17 @@ class Janela(QMainWindow):
             grade.addWidget(sb, 0, i * 2 + 1)
             self.sb_pos.append(sb)
             self._controles_objeto.append(sb)
-        b = QPushButton(T("Centralizar na mesa"))
-        b.clicked.connect(self._centralizar)
-        grade.addWidget(b, 1, 0, 1, 4)
-        self._controles_objeto.append(b)
         grade.setColumnStretch(1, 1)
         grade.setColumnStretch(3, 1)
-        v.addWidget(g)
+        c.addLayout(grade)
+        b = QPushButton(T("Centralizar na mesa"))
+        b.clicked.connect(self._centralizar)
+        c.addWidget(b)
+        self._controles_objeto.append(b)
+        v.addWidget(caixa)
 
-        g = QGroupBox(T("Dimensões"))
-        grade = QGridLayout(g)
+        caixa, c = self._cartao(T("Tamanho"), "tamanho")
+        grade = QGridLayout()
         self.sb_dim = []
         for i in range(3):
             grade.addWidget(self._rotulo_eixo("XYZ"[i], i), i, 0)
@@ -5097,24 +6157,25 @@ class Janela(QMainWindow):
         self.sb_pct.valueChanged.connect(self._mudou_pct)
         grade.addWidget(self.sb_pct, 3, 1)
         self._controles_objeto.append(self.sb_pct)
+        grade.setColumnStretch(1, 1)
+        c.addLayout(grade)
         self.cb_prop = QCheckBox(T("Escala uniforme"))
         self.cb_prop.setToolTip(T("Mantém a proporção entre X, Y e Z ao redimensionar"))
         self.cb_prop.setChecked(True)
         self.cb_prop.toggled.connect(self._mudou_proporcao)
-        grade.addWidget(self.cb_prop, 4, 0, 1, 2)
+        c.addWidget(self.cb_prop)
         self.lb_escala = QLabel("")
         self.lb_escala.setObjectName("fraco")
-        grade.addWidget(self.lb_escala, 5, 0, 1, 2)
+        c.addWidget(self.lb_escala)
         self.lb_aviso = QLabel("")
         self.lb_aviso.setStyleSheet("color: #ff7a7a;")
         self.lb_aviso.setWordWrap(True)
         self.lb_aviso.hide()
-        grade.addWidget(self.lb_aviso, 6, 0, 1, 2)
-        grade.setColumnStretch(1, 1)
-        v.addWidget(g)
+        c.addWidget(self.lb_aviso)
+        v.addWidget(caixa)
 
-        g = QGroupBox(T("Rotação 90°"))
-        grade = QGridLayout(g)
+        caixa, c = self._cartao(T("Rotação 90°"), "rotacao")
+        grade = QGridLayout()
         for i in range(3):
             grade.addWidget(self._rotulo_eixo("XYZ"[i], i), i, 0)
             for j, (texto, graus) in enumerate((("↺  −90°", -90), ("↻  +90°", 90))):
@@ -5122,56 +6183,137 @@ class Janela(QMainWindow):
                 b.clicked.connect(lambda _=False, e=i, gr=graus: self._girar(e, gr))
                 grade.addWidget(b, i, 1 + j)
                 self._controles_objeto.append(b)
-        dica = QLabel(T("Para rotação livre, use Rotacionar (R) no menu do botão direito."))
-        dica.setObjectName("fraco")
-        dica.setWordWrap(True)
-        grade.addWidget(dica, 3, 0, 1, 3)
-        v.addWidget(g)
+        c.addLayout(grade)
+        v.addWidget(caixa)
 
+        caixa, c = self._cartao(T("Informações do modelo"), "info", aberto=False)
+        self.lb_info_modelo = QLabel("")
+        self.lb_info_modelo.setTextFormat(Qt.TextFormat.RichText)
+        self.lb_info_modelo.setWordWrap(True)
+        c.addWidget(self.lb_info_modelo)
+        v.addWidget(caixa)
+        v.addStretch(1)
+
+        botoes = []
+        if sys.platform == "win32":
+            b = QPushButton(T("Abrir no fatiador"))
+            b.setObjectName("principal")
+            b.setMinimumHeight(36)
+            b.setToolTip(T("Manda as peças da mesa, já posicionadas, para o fatiador escolhido em Configurações"))
+            b.clicked.connect(self.abrir_mesa_no_fatiador)
+            self._controles_cena.append(b)
+            botoes.append(b)
         b_rest = QPushButton(T("Redefinir transformações"))
         b_rest.setToolTip(T("Restaura tamanho e rotação originais do objeto selecionado"))
         b_rest.clicked.connect(self.redefinir)
         self._controles_objeto.append(b_rest)
-        v.addWidget(b_rest)
-        v.addStretch(1)
-        return painel
+        botoes.append(b_rest)
+        return self._pagina_com_rodape(conteudo, botoes)
 
-    def _montar_aba_configuracoes(self):
-        painel = QWidget()
-        v = QVBoxLayout(painel)
-        v.setContentsMargins(4, 10, 4, 4)
+    def _montar_aba_pecas(self):
+        pagina = QWidget()
+        v = QVBoxLayout(pagina)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(10)
+        self.lista_objetos = QListWidget()
+        self.lista_objetos.setObjectName("lista_pecas")
+        self.lista_objetos.setIconSize(QSize(40, 40))
+        self.lista_objetos.currentRowChanged.connect(self._mudou_selecao)
+        self.lista_objetos.itemChanged.connect(self._peca_marcada)
+        v.addWidget(self.lista_objetos, 1)
+        dica = QLabel(T("Desmarque uma peça para escondê-la na mesa"))
+        dica.setObjectName("fraco")
+        dica.setWordWrap(True)
+        v.addWidget(dica)
+        caixa, c = self._cartao(T("Ocupação da mesa"), "ocupacao")
+        self.lb_ocupacao = QLabel("")
+        self.lb_ocupacao.setObjectName("fraco")
+        self.lb_ocupacao.setWordWrap(True)
+        c.addWidget(self.lb_ocupacao)
+        self.barra_ocupacao = QProgressBar()
+        self.barra_ocupacao.setRange(0, 100)
+        self.barra_ocupacao.setTextVisible(False)
+        self.barra_ocupacao.setFixedHeight(8)
+        c.addWidget(self.barra_ocupacao)
+        v.addWidget(caixa)
+        b_org = QPushButton(T("Organizar automaticamente"))
+        b_org.setObjectName("principal")
+        b_org.setMinimumHeight(36)
+        b_org.setToolTip(T("Distribuir os objetos na mesa automaticamente"))
+        b_org.clicked.connect(self.organizar)
+        v.addWidget(b_org)
+        linha = QHBoxLayout()
+        linha.setSpacing(8)
+        b_dup = QPushButton(T("Duplicar"))
+        b_dup.setToolTip(T("Coloca uma cópia da peça selecionada na mesa"))
+        b_dup.clicked.connect(self.duplicar_objeto)
+        b_rem = QPushButton(T("Remover"))
+        b_rem.setToolTip(T("Remover o objeto selecionado (Delete)"))
+        b_rem.clicked.connect(self.remover_objeto)
+        linha.addWidget(b_dup)
+        linha.addWidget(b_rem)
+        v.addLayout(linha)
+        self._controles_cena.append(b_org)
+        self._controles_objeto += [b_dup, b_rem]
+        return pagina
+
+    def _montar_aba_biblioteca(self):
+        pagina = QWidget()
+        v = QVBoxLayout(pagina)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(8)
+        v.addWidget(self.bib_lateral, 1)
+        b = QPushButton(T("Abrir a Biblioteca completa"))
+        b.clicked.connect(lambda: self._ir_para(self.PAG_BIBLIOTECA))
+        v.addWidget(b)
+        return pagina
+
+    def _montar_aba_aparencia(self):
+        conteudo = QWidget()
+        v = QVBoxLayout(conteudo)
+        v.setContentsMargins(0, 0, 4, 4)
         v.setSpacing(10)
 
-        g = QGroupBox(T("Idioma"))
-        gv = QVBoxLayout(g)
-        self.cmb_idioma = QComboBox()
-        for codigo, nome in idiomas.IDIOMAS.items():
-            self.cmb_idioma.addItem(nome, codigo)
-        self.cmb_idioma.setCurrentIndex(max(0, self.cmb_idioma.findData(idiomas.atual())))
-        self.cmb_idioma.currentIndexChanged.connect(self._mudou_idioma)
-        gv.addWidget(self.cmb_idioma)
-        v.addWidget(g)
+        caixa, c = self._cartao(T("Cor dos modelos"), "cor")
+        linha = QHBoxLayout()
+        linha.setSpacing(8)
+        for cor in ("#4fc3f7", "#00ae9b", "#f08a3c", "#e6e6e6", "#9b6bff", "#e25563"):
+            b = QToolButton()
+            b.setFixedSize(28, 28)
+            b.setToolTip(cor.upper())
+            b.setStyleSheet(f"QToolButton {{ background: {cor}; border: 2px solid #2a2e33; border-radius: 14px; }}"
+                            f"QToolButton:hover {{ border-color: white; }}")
+            b.clicked.connect(lambda _=False, cr=cor: self._cor_rapida(cr))
+            linha.addWidget(b)
+        linha.addStretch(1)
+        c.addLayout(linha)
+        self.b_cor = QPushButton("")
+        self.b_cor.setToolTip(T("Outra cor…"))
+        self.b_cor.clicked.connect(self._escolher_cor)
+        c.addWidget(self.b_cor)
+        v.addWidget(caixa)
 
-        g = QGroupBox(T("Exibição"))
-        grade = QGridLayout(g)
-        grade.addWidget(QLabel(T("Modo de renderização")), 0, 0)
+        caixa, c = self._cartao(T("Exibição"), "exibicao")
+        c.addWidget(QLabel(T("Modo de renderização")))
         self.cmb_modo = QComboBox()
         self.cmb_modo.addItems([T("Sólido"), T("Wireframe"), T("Sólido + wireframe")])
         self.cmb_modo.currentIndexChanged.connect(self._mudou_modo)
-        grade.addWidget(self.cmb_modo, 0, 1)
-        grade.addWidget(QLabel(T("Cor do objeto")), 1, 0)
-        self.b_cor = QPushButton("")
-        self.b_cor.clicked.connect(self._escolher_cor)
-        grade.addWidget(self.b_cor, 1, 1)
+        c.addWidget(self.cmb_modo)
         self.cb_mesa = QCheckBox(T("Exibir mesa"))
         self.cb_mesa.setChecked(True)
         self.cb_mesa.toggled.connect(self._mudou_mostrar_mesa)
-        grade.addWidget(self.cb_mesa, 2, 0, 1, 2)
-        grade.setColumnStretch(1, 1)
-        v.addWidget(g)
+        c.addWidget(self.cb_mesa)
+        v.addWidget(caixa)
 
-        g = QGroupBox(T("Volume de impressão"))
-        grade = QGridLayout(g)
+        caixa, c = self._cartao(T("Mesa da impressora"), "mesa")
+        c.addWidget(QLabel(T("Nome da mesa")))
+        self.ed_nome_mesa = QLineEdit()
+        self.ed_nome_mesa.setPlaceholderText(T("Minha impressora"))
+        self.ed_nome_mesa.setMaxLength(60)
+        self.ed_nome_mesa.textChanged.connect(self._mudou_nome_mesa)
+        c.addWidget(self.ed_nome_mesa)
+        c.addWidget(QLabel(T("Tamanho")))
+        grade = QGridLayout()
         self.sb_mesa = []
         for i, eixo in enumerate((T("Largura (X)"), T("Profundidade (Y)"), T("Altura (Z)"))):
             grade.addWidget(QLabel(eixo), i, 0)
@@ -5180,10 +6322,31 @@ class Janela(QMainWindow):
             grade.addWidget(sb, i, 1)
             self.sb_mesa.append(sb)
         grade.setColumnStretch(1, 1)
-        v.addWidget(g)
+        c.addLayout(grade)
+        v.addWidget(caixa)
+        v.addStretch(1)
 
-        g = QGroupBox(T("Fatiador (impressão 3D)"))
-        gv = QVBoxLayout(g)
+        b = QPushButton(T("Voltar ao padrão"))
+        b.setToolTip(T("Cor, modo de exibição e mesa voltam como vieram no programa"))
+        b.clicked.connect(self._aparencia_padrao)
+        return self._pagina_com_rodape(conteudo, [b])
+
+    def _montar_aba_configuracoes(self):
+        conteudo = QWidget()
+        v = QVBoxLayout(conteudo)
+        v.setContentsMargins(0, 0, 4, 4)
+        v.setSpacing(10)
+
+        caixa, c = self._cartao(T("Idioma"), "idioma")
+        self.cmb_idioma = QComboBox()
+        for codigo, nome in idiomas.IDIOMAS.items():
+            self.cmb_idioma.addItem(nome, codigo)
+        self.cmb_idioma.setCurrentIndex(max(0, self.cmb_idioma.findData(idiomas.atual())))
+        self.cmb_idioma.currentIndexChanged.connect(self._mudou_idioma)
+        c.addWidget(self.cmb_idioma)
+        v.addWidget(caixa)
+
+        caixa, c = self._cartao(T("Fatiador (impressão 3D)"), "fatiador")
         lin = QHBoxLayout()
         self.cmb_fatiador = QComboBox()
         instalados = fatiadores_instalados()
@@ -5199,58 +6362,109 @@ class Janela(QMainWindow):
         b = QPushButton(T("Procurar…"))
         b.clicked.connect(self._procurar_fatiador)
         lin.addWidget(b)
-        gv.addLayout(lin)
+        c.addLayout(lin)
         lb = QLabel(T("Para quem imprime em 3D: o botão direito no modelo (na biblioteca ou na mesa) ganha "
                       "'Abrir no fatiador', que abre o modelo direto no programa escolhido aqui."))
         lb.setObjectName("fraco")
         lb.setWordWrap(True)
-        gv.addWidget(lb)
-        v.addWidget(g)
+        c.addWidget(lb)
+        v.addWidget(caixa)
 
-        g = QGroupBox("Windows")
-        gv = QVBoxLayout(g)
-        b = QPushButton(T("Definir como visualizador padrão"))
+        caixa, c = self._cartao("Windows", "windows")
+        b = QPushButton(T("Usar como visualizador padrão"))
+        b.setObjectName("destaque")
+        b.setMinimumHeight(36)
         b.clicked.connect(self.registrar_padrao)
-        gv.addWidget(b)
+        c.addWidget(b)
         lb = QLabel(T("Faz os arquivos .stl, .3mf, .obj e .ply abrirem neste programa com dois cliques."))
         lb.setObjectName("fraco")
         lb.setWordWrap(True)
-        gv.addWidget(lb)
-        v.addWidget(g)
+        c.addWidget(lb)
+        v.addWidget(caixa)
 
         if not instalado_pela_loja():   # a versão da loja é atualizada pela própria loja
-            g = QGroupBox(T("Atualizações"))
-            gv = QVBoxLayout(g)
+            caixa, c = self._cartao(T("Atualizações"), "atualizacoes")
             cb = QCheckBox(T("Procurar atualizações ao abrir"))
             cb.setChecked(self.cfg.value("atualizacao_verificar", True, type=bool))
-            cb.toggled.connect(lambda v: self.cfg.setValue("atualizacao_verificar", v))
-            gv.addWidget(cb)
+            cb.toggled.connect(lambda sim: self.cfg.setValue("atualizacao_verificar", sim))
+            c.addWidget(cb)
             b = QPushButton(T("Procurar agora"))
             b.clicked.connect(self.procurar_atualizacao_agora)
-            gv.addWidget(b)
+            c.addWidget(b)
             lb = QLabel(T("Versão instalada: {v}. O {nome} só consulta o GitHub para ver se há versão nova; "
                           "nenhum dado seu é enviado.", v=VERSAO, nome=nome_app()))
             lb.setObjectName("fraco")
             lb.setWordWrap(True)
-            gv.addWidget(lb)
-            v.addWidget(g)
+            c.addWidget(lb)
+            v.addWidget(caixa)
 
-        g = QGroupBox(T("Atalhos do teclado"))
-        gv = QVBoxLayout(g)
+        caixa, c = self._cartao(T("Atalhos do teclado"), "atalhos")
         b = QPushButton(T("Ver atalhos…"))
         b.setToolTip("F1")
         b.clicked.connect(self.mostrar_atalhos)
-        gv.addWidget(b)
-        v.addWidget(g)
-
-        g = QGroupBox(T("Sobre"))
-        gv = QVBoxLayout(g)
-        b = QPushButton(T("Sobre o {nome}…", nome=nome_app()))
-        b.clicked.connect(self.mostrar_sobre)
-        gv.addWidget(b)
-        v.addWidget(g)
+        c.addWidget(b)
+        v.addWidget(caixa)
         v.addStretch(1)
-        return painel
+
+        rodape = QHBoxLayout()
+        lb = QLabel(f"{nome_app()} {VERSAO}")
+        lb.setObjectName("fraco")
+        rodape.addWidget(lb)
+        rodape.addStretch(1)
+        link = QLabel(f"<a href='#' style='color:{COR_DESTAQUE}; text-decoration:none'>"
+                      f"{T('Sobre o {nome}', nome=nome_app())}</a>")
+        link.linkActivated.connect(lambda _l: self.mostrar_sobre())
+        rodape.addWidget(link)
+        return self._pagina_com_rodape(conteudo, [rodape])
+
+    # ---- ações do painel da direita ----
+    def _peca_marcada(self, item):
+        linha = self.lista_objetos.row(item)
+        if 0 <= linha < len(self.cena.pecas):
+            self.cena.pecas[linha].oculto = item.checkState() != Qt.CheckState.Checked
+            self.visor.update()
+
+    def duplicar_objeto(self):
+        m = self.sel
+        if m is None:
+            return
+        novo = Modelo(m.original, m.caminho, m.nome)
+        novo.definir(R=m.R.copy(), S=m.S.copy())
+        self.cena.registrar()
+        self.cena.adicionar(novo)
+        self._refazer_tela()
+
+    def _cor_rapida(self, cor):
+        self.visor.cor = QColor(cor)
+        self.cfg.setValue("cor", cor)
+        self._pintar_botao_cor()
+        self.visor.update()
+
+    def _mudou_nome_mesa(self, texto):
+        self.cfg.setValue("mesa_nome", texto.strip())
+        self._atualizar_ocupacao()
+        self._atualizar_cabecalho()
+
+    def _aparencia_padrao(self):
+        self._cor_rapida("#4fc3f7")
+        self.cmb_modo.setCurrentIndex(0)
+        self.cb_mesa.setChecked(True)
+        for sb, valor in zip(self.sb_mesa, MESA_PADRAO):
+            sb.setValue(valor)
+        self.ed_nome_mesa.setText("")
+
+    def _atualizar_ocupacao(self):
+        if not hasattr(self, "barra_ocupacao"):
+            return
+        pecas = [m for m in self.cena.pecas if not getattr(m, "oculto", False)]
+        area = sum(float(m.dim[0]) * float(m.dim[1]) for m in pecas)
+        mesa = max(1.0, float(self.visor.mesa[0]) * float(self.visor.mesa[1]))
+        pct = int(round(min(100.0, 100.0 * area / mesa)))
+        self.barra_ocupacao.setValue(pct)
+        nome = self.ed_nome_mesa.text().strip() if hasattr(self, "ed_nome_mesa") else ""
+        medidas = f"{num(self.visor.mesa[0], 0)} × {num(self.visor.mesa[1], 0)} mm"
+        texto = T("Ocupam {p}% da mesa ({m})", p=pct, m=medidas)
+        self.lb_ocupacao.setText(f"<b>{nome}</b><br>{texto}" if nome else texto)
 
     def _procurar_fatiador(self):
         r = localizar_fatiador(self)
@@ -5266,7 +6480,7 @@ class Janela(QMainWindow):
     # ---- janela "Atalhos" ----
     ATALHOS = (
         ("Visualizador", (
-            ("Ctrl+O", "Abrir"), ("Ctrl+I", "Importar"), ("Ctrl+E", "Exportar"),
+            ("Ctrl+O", "Abrir"), ("Ctrl+I", "Adicionar à mesa"), ("Ctrl+E", "Exportar"),
             ("Ctrl+Z / Ctrl+Y", "Desfazer / refazer"), ("Del", "Remover o objeto selecionado"),
             ("M · R · S", "Mover · girar · escalar"), ("D", "Medir"), ("F", "Ajustar à tela"),
             ("Esc", "Soltar a ferramenta"), ("Botão esquerdo", "Orbitar"),
@@ -5275,7 +6489,7 @@ class Janela(QMainWindow):
             ("Ctrl+C · Ctrl+X · Ctrl+V", "Copiar · recortar · colar"), ("Ctrl+D", "Duplicar"), ("F2", "Renomear"),
             ("Del", "Mandar para a Lixeira"), ("Ctrl+Z", "Desfazer"), ("Ctrl+Shift+N", "Nova pasta"),
             ("Ctrl+A", "Selecionar tudo"), ("Ctrl / Shift + clique", "Selecionar vários"),
-            ("Enter · duplo clique", "Abrir"), ("Backspace", "Voltar uma pasta"), ("F5", "Atualizar"),
+            ("Enter · duplo clique", "Abrir"), ("Backspace", "Voltar uma pasta"), ("Alt+← · Alt+→", "Voltar · avançar"), ("F5", "Atualizar"),
             ("Ctrl+T · Ctrl+W", "Nova aba · fechar aba"), ("F6", "Próxima janela"),
             ("Ctrl + clique na pasta", "Abrir na próxima janela"), ("Arrastar · Ctrl + arrastar", "Mover · copiar"),
             ("Dois cliques na aba", "Janela em tela cheia"), ("Ctrl + roda do mouse", "Tamanho das miniaturas"))),
@@ -5417,7 +6631,7 @@ class Janela(QMainWindow):
         tem, sel = bool(self.cena.pecas), self.sel is not None
         if not tem:
             menu.addAction(T("Abrir…") + "\tCtrl+O", self.abrir_dialogo)
-            menu.addAction(T("Importar…") + "\tCtrl+I", self.importar_dialogo)
+            menu.addAction(T("Adicionar à mesa") + "…\tCtrl+I", self.importar_dialogo)
             menu.exec(pos)
             return
 
@@ -5449,7 +6663,7 @@ class Janela(QMainWindow):
         a.setEnabled(bool(self.cena._refazer))
         menu.addSeparator()
 
-        menu.addAction(T("Salvar captura de tela (PNG)…"), self.salvar_captura)
+        menu.addAction(icone_mesa("exibir"), T("Tirar print da mesa (PNG)…"), self.salvar_captura)
         if sys.platform == "win32":
             menu.addSeparator()
             menu.addAction(T("Abrir no fatiador ({f})", f=ler_fatiador()[0]), self.abrir_mesa_no_fatiador)
@@ -5485,20 +6699,21 @@ class Janela(QMainWindow):
         self.visor.cor = QColor(str(c.value("cor", "#4fc3f7")))
         self.visor.modo = int(c.value("modo", 0, type=int))
         self.visor.mostrar_mesa = bool(c.value("mostrar_mesa", True, type=bool))
-        self.visor.mesa = [float(c.value("mesa_x", 225.0, type=float)),
-                           float(c.value("mesa_y", 225.0, type=float)),
-                           float(c.value("mesa_z", 265.0, type=float))]
+        self.visor.mesa = [float(c.value("mesa_x", MESA_PADRAO[0], type=float)),
+                           float(c.value("mesa_y", MESA_PADRAO[1], type=float)),
+                           float(c.value("mesa_z", MESA_PADRAO[2], type=float))]
         geo = c.value("geometria")
         if geo is not None:
             self.restoreGeometry(geo)
 
-        for w in [self.cmb_modo, self.cb_mesa] + self.sb_mesa:
+        for w in [self.cmb_modo, self.cb_mesa, self.ed_nome_mesa] + self.sb_mesa:
             w.blockSignals(True)
+        self.ed_nome_mesa.setText(str(c.value("mesa_nome", "") or ""))
         self.cmb_modo.setCurrentIndex(self.visor.modo)
         self.cb_mesa.setChecked(self.visor.mostrar_mesa)
         for i, sb in enumerate(self.sb_mesa):
             sb.setValue(self.visor.mesa[i])
-        for w in [self.cmb_modo, self.cb_mesa] + self.sb_mesa:
+        for w in [self.cmb_modo, self.cb_mesa, self.ed_nome_mesa] + self.sb_mesa:
             w.blockSignals(False)
         self._pintar_botao_cor()
         self.visor.enquadrar()
@@ -5605,6 +6820,7 @@ class Janela(QMainWindow):
         if substituir and len(modelos) > 1:
             self.cena.organizar(self.visor.mesa[0])
         self.cfg.setValue("ultima_pasta", os.path.dirname(caminhos[0]))
+        self.biblioteca.anotar_recentes(caminhos)
         if trocar_pagina:
             self._ir_para(self.PAG_VISUALIZADOR)
         self.visor.atualizar(enquadrar=True)
@@ -5630,14 +6846,17 @@ class Janela(QMainWindow):
             return f"_{num(m.S[0] * 100, 0)}pct"
         return "_editado"
 
-    def exportar(self):
+    def exportar(self, fmt="stl"):
         pecas = self.cena.pecas
         if not pecas:
             return
+        fmt = fmt if fmt in FORMATOS_EXPORTAR else "stl"
+        sigla = fmt.upper()
+        titulo = T("Exportar {f}", f=sigla)
         lista = pecas
         if len(pecas) > 1:
             caixa = QMessageBox(self)
-            caixa.setWindowTitle(T("Exportar STL"))
+            caixa.setWindowTitle(titulo)
             caixa.setText(T("Objetos na mesa: {n}. O que deseja exportar?", n=len(pecas)))
             b_todos = caixa.addButton(T("Todos em um arquivo"), QMessageBox.ButtonRole.AcceptRole)
             b_sel = caixa.addButton(T("Somente o selecionado"), QMessageBox.ButtonRole.AcceptRole)
@@ -5651,19 +6870,30 @@ class Janela(QMainWindow):
                 return
         primeira = lista[0]
         pasta = os.path.dirname(primeira.caminho)
+        ext = "." + fmt
         if len(lista) == 1:
-            sugestao = os.path.splitext(primeira.nome)[0] + self._sufixo(primeira) + ".stl"
+            sugestao = os.path.splitext(primeira.nome)[0] + self._sufixo(primeira) + ext
         else:
-            sugestao = "mesa_" + time.strftime("%Y%m%d_%H%M") + ".stl"
-        caminho, _ = QFileDialog.getSaveFileName(self, T("Exportar STL"), os.path.join(pasta, sugestao),
-                                                 f"{T('Arquivos STL')} (*.stl)")
+            sugestao = "mesa_" + time.strftime("%Y%m%d_%H%M") + ext
+        caminho, _ = QFileDialog.getSaveFileName(self, titulo, os.path.join(pasta, sugestao),
+                                                 T("Arquivos {f}", f=sigla) + f" (*{ext})")
         if not caminho:
             return
-        if not caminho.lower().endswith(".stl"):
-            caminho += ".stl"
+        if not caminho.lower().endswith(ext):
+            caminho += ext
         try:
-            salvar_stl(caminho, np.concatenate([m.atual for m in lista]),
-                       f"{APP_NOME} - {os.path.splitext(os.path.basename(caminho))[0]}")
+            if fmt == "stl":
+                salvar_stl(caminho, np.concatenate([m.atual for m in lista]),
+                           f"{APP_NOME} - {os.path.splitext(os.path.basename(caminho))[0]}")
+            elif fmt == "3mf":
+                # os fatiadores contam a mesa a partir do canto: desloca para cair no mesmo lugar
+                mesa = self.visor.mesa
+                desloc = np.array([mesa[0] / 2, mesa[1] / 2, 0.0], dtype=np.float32)
+                salvar_3mf(caminho, [(m.nome, m.atual + desloc) for m in lista])
+            elif fmt == "obj":
+                salvar_obj(caminho, [(m.nome, m.atual) for m in lista])
+            else:
+                salvar_ply(caminho, np.concatenate([m.atual for m in lista]))
         except Exception as ex:
             QMessageBox.critical(self, nome_app(), T("Não foi possível exportar:") + f"\n{ex}")
             return
@@ -5821,6 +7051,7 @@ class Janela(QMainWindow):
         self.visor.mesa[i] = valor
         self.cfg.setValue(("mesa_x", "mesa_y", "mesa_z")[i], valor)
         self.visor.update()
+        self._atualizar_ocupacao()
         self._atualizar_campos()
 
     # ---- atualizar campos ----
@@ -5900,10 +7131,19 @@ class Janela(QMainWindow):
         self.lista_objetos.blockSignals(True)
         self.lista_objetos.clear()
         for i, m in enumerate(self.cena.pecas):
-            self.lista_objetos.addItem(m.nome)
+            it = QListWidgetItem(m.nome)
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            it.setCheckState(Qt.CheckState.Unchecked if getattr(m, "oculto", False) else Qt.CheckState.Checked)
+            png = self.miniaturas.caminho_cache(m.caminho)
+            if png and os.path.isfile(png):
+                it.setIcon(QIcon(png))
+            d = m.dim
+            it.setToolTip(f"{m.caminho}\n{num(d[0])} × {num(d[1])} × {num(d[2])} mm")
+            self.lista_objetos.addItem(it)
             if m is self.sel:
                 self.lista_objetos.setCurrentRow(i)
         self.lista_objetos.blockSignals(False)
+        self._atualizar_ocupacao()
         self._atualizar_campos()
 
     def _atualizar_campos(self):
@@ -5913,19 +7153,25 @@ class Janela(QMainWindow):
         for w in self._controles_objeto:
             w.setEnabled(m is not None)
         if not pecas:
-            self.lb_nome.setText(T("Nenhum arquivo aberto"))
             self.setWindowTitle(nome_app())
         elif len(pecas) == 1:
-            self.lb_nome.setText(pecas[0].nome)
             self.setWindowTitle(f"{pecas[0].nome} — {nome_app()}")
         else:
-            self.lb_nome.setText(T("Objetos na mesa: {n}", n=len(pecas)))
             self.setWindowTitle(f"{T('Objetos: {n}', n=len(pecas))} — {nome_app()}")
-        self.lb_nome.setToolTip(m.caminho if m is not None else "")
+        self._atualizar_cabecalho()
         if m is None:
             self.lb_escala.setText("")
             self.lb_aviso.hide()
+            self.lb_info_modelo.setText("")
             return
+        pts = m.original.reshape(-1, 3)
+        orig = pts.max(0) - pts.min(0)
+        self.lb_info_modelo.setText(
+            "<table cellspacing='0' cellpadding='3'>"
+            f"<tr><td style='color:#8a9097; padding-right:10px'>{T('Arquivo')}</td><td>{m.nome}</td></tr>"
+            f"<tr><td style='color:#8a9097; padding-right:10px'>{T('Triângulos')}</td><td>{num(len(m.original), 0)}</td></tr>"
+            f"<tr><td style='color:#8a9097; padding-right:10px'>{T('Tamanho original')}</td>"
+            f"<td>{num(orig[0])} × {num(orig[1])} × {num(orig[2])} mm</td></tr></table>")
         self._mostrar_medidas(m.dim)
         centro = (m.mn + m.mx) / 2
         for i, sb in enumerate(self.sb_pos):
@@ -5971,7 +7217,7 @@ def aplicar_tema(app):
         QFrame#topo QPushButton {{ background: transparent; border: 1px solid #3c4046; border-radius: 8px; padding: 6px 14px; }}
         QFrame#topo QPushButton:checked {{ background: {COR_DESTAQUE}; color: white; border-color: {COR_DESTAQUE}; font-weight: bold; }}
         QLabel#titulo {{ color: {COR_DESTAQUE}; font-weight: bold; font-size: 14px; }}
-        QWidget#lateral {{ background: #1f2124; border-left: 1px solid #33363b; }}
+        QWidget#lateral {{ background: #141618; border-left: 1px solid #24272b; }}
         QFrame#cartao {{ background: #26292d; border: 1px solid #33363b; border-radius: 10px; }}
         QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; }}
         QTabWidget::pane {{ border: none; }}
@@ -5994,7 +7240,6 @@ def aplicar_tema(app):
         QListWidget::item {{ border-radius: 6px; padding: 3px; }}
         QListWidget::item:selected {{ background: rgba(0,174,155,110); color: white; }}
         QListWidget::item:hover:!selected {{ background: #24272b; }}
-        QListWidget#grade {{ background: #1a1c1f; }}
         QLabel#nome {{ font-weight: bold; font-size: 14px; }}
         QLabel#fraco {{ color: #8a8f96; font-size: 12px; }}
         QLabel#bolha {{ background: rgba(20,22,25,225); color: white; border: 1px solid {COR_DESTAQUE};
@@ -6033,9 +7278,69 @@ def aplicar_tema(app):
         QMenu::separator {{ height: 1px; background: #3c4046; margin: 4px 8px; }}
         QMenu::item:disabled {{ color: #666; }}
         QStatusBar {{ background: #17191c; color: #9aa0a6; }}
-        QFrame#painel {{ background: #1f2124; border: 1px solid #33363b; border-radius: 10px; }}
+        QFrame#painel {{ background: #1b1e21; border: 1px solid #2a2e33; border-radius: 10px; }}
+        QFrame#lateral {{ background: #141618; border-left: 1px solid #24272b; }}
+        QFrame#trilho {{ background: #121416; border-left: 1px solid #24272b; }}
+        QToolButton#trilho {{ background: transparent; border: none; border-radius: 10px; }}
+        QToolButton#trilho:hover {{ background: #25282c; }}
+        QToolButton#trilho:checked {{ background: #173b37; }}
+        QFrame#cartao_lateral {{ background: #1b1e21; border: 1px solid #2a2e33; border-radius: 10px; }}
+        QPushButton#cab_cartao {{ background: transparent; border: none; text-align: left; min-height: 0; font-weight: bold;
+                                  padding: 6px 0; color: #e6e8ea; }}
+        QPushButton#cab_cartao:hover {{ color: {COR_DESTAQUE}; }}
+        QFrame#rodape_lateral {{ border-top: 1px solid #24272b; }}
+        QPushButton#destaque {{ background: #173b37; color: #5fe0cf; border: 1px solid {COR_DESTAQUE}; font-weight: bold; }}
+        QPushButton#destaque:hover {{ background: #1d4a45; }}
+        QToolButton#topo_cmd {{ background: transparent; border: none; border-radius: 7px; padding: 5px 9px;
+                                color: #d7dade; }}
+        QToolButton#topo_cmd:hover {{ background: #2c3035; }}
+        QToolButton#topo_cmd:disabled {{ color: #5c6066; }}
+        QToolButton#topo_cmd::menu-indicator {{ image: none; width: 0; }}
+        QListWidget#lista_pecas::item {{ padding: 6px; border-radius: 8px; }}
+        QFrame#nav_bib {{ background: #141618; border-right: 1px solid #24272b; }}
+        QPushButton#item_nav {{ background: transparent; border: none; border-radius: 6px; text-align: left;
+                                padding: 7px 10px; color: #c9cdd2; }}
+        QPushButton#item_nav:hover {{ background: #25282c; }}
+        QPushButton#item_nav[ativo="true"] {{ background: #173b37; color: white; }}
+        QLabel#secao_nav {{ color: #7d838a; font-size: 11px; letter-spacing: 1px; padding: 14px 10px 4px 10px; }}
+        QListWidget#lista_nav, QTreeWidget#arvore_nav {{ background: transparent; border: none; padding: 0; }}
+        QListWidget#lista_nav::item {{ padding: 6px 8px; border-radius: 6px; color: #c9cdd2; }}
+        QListWidget#lista_nav::item:hover {{ background: #25282c; }}
+        QTreeWidget#arvore_nav::item {{ padding: 5px 2px; border-radius: 6px; color: #c9cdd2; }}
+        QTreeWidget#arvore_nav::item:hover {{ background: #25282c; }}
+        QTreeWidget#arvore_nav::item:selected {{ background: #173b37; color: white; }}
+        QFrame#barra_comandos {{ background: #17191c; border: none; border-top: 1px solid #2a2e33;
+                                 border-bottom: 1px solid #2a2e33; }}
+        QFrame#topo_bib {{ background: #121416; }}
+        QLabel#titulo_painel {{ color: #c9cdd2; font-size: 12px; padding: 2px 4px; }}
+        QToolButton#cmd_novo {{ background: {COR_DESTAQUE}; color: #06201d; font-weight: bold; border: none;
+                                border-radius: 7px; padding: 6px 12px; }}
+        QToolButton#cmd_novo:hover {{ background: #00c4ae; }}
+        QToolButton#cmd_novo::menu-indicator, QToolButton#cmd_texto::menu-indicator {{ image: none; width: 0; }}
+        QToolButton#cmd_icone {{ background: transparent; border: none; border-radius: 7px; padding: 6px; }}
+        QToolButton#cmd_icone:hover {{ background: #2c3035; }}
+        QToolButton#cmd_texto {{ background: transparent; border: none; border-radius: 7px; padding: 6px 10px;
+                                 color: #d7dade; }}
+        QToolButton#cmd_texto:hover {{ background: #2c3035; }}
+        QToolButton#nav_endereco {{ background: #23272b; border: 1px solid #33383d; border-radius: 8px;
+                                    min-width: 30px; min-height: 28px; }}
+        QToolButton#nav_endereco:hover {{ border-color: {COR_DESTAQUE}; }}
+        QToolButton#nav_endereco:disabled {{ background: #1b1e21; border-color: #26292d; }}
+        QFrame#endereco {{ background: #1f2225; border: 1px solid #2c3035; border-radius: 8px; min-height: 30px; }}
+        QFrame#rodape_bib {{ border-top: 1px solid #24272b; }}
+        QFrame#detalhes_bib {{ background: #141618; border-left: 1px solid #24272b; }}
+        QLabel#previa {{ background: #1d2023; border: 1px solid #2a2e33; border-radius: 12px; color: #8a9097; }}
+        QLabel#chip {{ background: #23272b; color: #c9cdd2; border-radius: 5px; padding: 3px 8px; font-size: 11px; }}
+        QLabel#chip_destaque {{ background: #173b37; color: #5fe0cf; border-radius: 5px; padding: 3px 8px;
+                                font-size: 11px; font-weight: bold; }}
+        QPushButton#plano {{ background: transparent; border: none; color: #9aa0a6; }}
+        QPushButton#plano:hover {{ color: white; }}
+        QListWidget#grade {{ background: #1b1e21; border: none; }}
+        QListWidget#grade::item {{ border: 1px solid transparent; border-radius: 10px; padding: 6px; margin: 3px; }}
+        QListWidget#grade::item:hover:!selected {{ background: #24282c; border-color: #34383d; }}
+        QListWidget#grade::item:selected {{ background: #16302d; border: 1px solid {COR_DESTAQUE}; color: white; }}
         QFrame#painel[ativo="true"] {{ border: 1px solid {COR_DESTAQUE}; }}
-        QFrame#painel QTabBar::tab {{ padding: 4px 6px 4px 10px; margin-right: 2px; max-width: 180px; font-size: 12px; }}
+        QWidget#cab_painel QTabBar::tab {{ padding: 4px 6px 4px 10px; margin-right: 2px; max-width: 180px; font-size: 12px; }}
         QLabel#numero_painel {{ color: {COR_DESTAQUE}; font-size: 16px; font-weight: bold; padding: 0 2px; }}
         QToolButton#mais_aba {{ background: transparent; border: 1px solid #3c4046; border-radius: 6px;
                                 font-weight: bold; min-width: 24px; min-height: 22px; }}
