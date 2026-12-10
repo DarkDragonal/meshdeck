@@ -32,7 +32,8 @@ A free alternative to the discontinued Windows 3D Viewer.
 - **Library** that works like a file explorer: browse into folders (← button, Backspace or the mouse back button), folders show a collage of the models inside, switch between **Thumbnails** and **List**, resize thumbnails with a slider or Ctrl + mouse wheel, search by name and see details (dimensions, triangles, size and date).
 - **Manage your files without leaving the app:** copy, cut, paste, rename (F2), duplicate, new folder, extract .zip and delete (goes to the Recycle Bin). Everything can be undone with **Ctrl+Z**, and duplicate names ask whether to replace, skip or keep both.
 - **Up to 4 panes side by side**, each with its own tabs: drag files from one to another to move them (Ctrl copies) or drop files straight from Windows Explorer.
-- **Export to STL, 3MF, OBJ or PLY** and **take a screenshot of the plate (PNG)** from the right-click menu.
+- **Split and merge parts:** a file with several loose parts becomes separate parts (named as in the 3MF) that you can move on their own; **Ctrl + click** selects several to move, rotate or merge; **Lay face on plate** (L) puts the clicked face down on the plate.
+- **Export to STL, 3MF, OBJ or PLY** (all in one file or each part in its own file) and **take a screenshot of the plate (PNG)** from the right-click menu.
 - **Side panel with 5 tabs:** Object, Parts on the plate (hide, duplicate, plate usage), Quick library (drag onto the plate), Appearance (colors, plate name and size) and Settings.
 - **Windows 11–style library:** back, forward and up at the top (Alt+← / Alt+→ and the mouse side buttons), **Recent**, **Favorites**, folder tree, sort by name, date, size or type, and a **Details** pane you can show, hide and resize (Alt+Shift+P).
 - **For 3D printing: open in your slicer.** Pick your slicer in **Settings → Slicer** (OrcaSlicer, PrusaSlicer, Bambu Studio, UltiMaker Cura, SuperSlicer, Creality Print, CHITUBOX, Lychee Slicer or any other). Right-clicking a model in the library or on the plate then shows **Open in slicer**. From the plate, objects keep their current position. If you only want to view models, you can ignore this option.
@@ -47,8 +48,12 @@ A free alternative to the discontinued Windows 3D Viewer.
 
 | Action | How |
 |---|---|
-| Orbit the view | Drag with the left button |
-| Pan the view | Drag with the right or middle button |
+| Move a part | Drag the part with the left button |
+| Rotate the plate | Drag with the right button (or the left one off the parts) |
+| Pan the view | Drag with the middle button or with **Shift** |
+| Select several parts | **Ctrl** + click · **Ctrl+A** for all |
+| Split into parts / merge parts | **Ctrl+Shift+S** / **Ctrl+J** |
+| Lay a face on the plate | **L**, then click the face |
 | Zoom | Mouse wheel |
 | Tools menu | Right-click (without dragging) |
 | Move / Rotate / Scale / Measure | **M** / **R** / **S** / **D** (Esc to exit) |

@@ -32,9 +32,16 @@ STL_DTYPE = np.dtype([("normal", "<f4", (3,)), ("v", "<f4", (3, 3)), ("attr", "<
 
 def carregar_modelo(caminho):
     """Lê .stl, .3mf, .obj ou .ply e devolve um array (N, 3, 3) de triângulos."""
+    return carregar_modelo_partes(caminho)[0]
+
+
+def carregar_modelo_partes(caminho):
+    """Como carregar_modelo, mas também devolve as partes que o próprio arquivo nomeia (3MF):
+    (triângulos, nomes, rótulo de cada triângulo) — nomes e rótulos são None quando o arquivo não tem."""
     ext = os.path.splitext(caminho)[1].lower()
+    grupos = []
     if ext == ".3mf":
-        tris = _ler_3mf(caminho)
+        tris = _ler_3mf(caminho, grupos)
     elif ext == ".obj":
         tris = _ler_obj(caminho)
     elif ext == ".ply":
@@ -44,10 +51,17 @@ def carregar_modelo(caminho):
     if tris is None or len(tris) == 0:
         raise ValueError(T("Nenhum triângulo encontrado neste arquivo."))
     tris = np.asarray(tris, dtype=np.float32).reshape(-1, 3, 3)
-    tris = tris[np.isfinite(tris).all(axis=(1, 2))]
+    rotulos = nomes = None
+    if len(grupos) > 1 and sum(n for _, n in grupos) == len(tris):
+        nomes = [nome for nome, _ in grupos]
+        rotulos = np.repeat(np.arange(len(grupos), dtype=np.int32), [n for _, n in grupos])
+    validos = np.isfinite(tris).all(axis=(1, 2))
+    tris = tris[validos]
+    if rotulos is not None:
+        rotulos = rotulos[validos]
     if len(tris) == 0:
         raise ValueError(T("O arquivo não tem triângulos válidos."))
-    return np.ascontiguousarray(tris)
+    return np.ascontiguousarray(tris), nomes, rotulos
 
 
 def _juntar(vertices, faces):
@@ -127,7 +141,7 @@ def _matriz_3mf(texto):
     return m
 
 
-def _ler_3mf(caminho):
+def _ler_3mf(caminho, grupos=None):
     try:
         z = zipfile.ZipFile(caminho)
     except zipfile.BadZipFile:
@@ -161,7 +175,7 @@ def _ler_3mf(caminho):
                     elif tipo == "components":
                         for c in filho:
                             comps.append((c.get("objectid"), _matriz_3mf(c.get("transform")), _atributo(c, "path")))
-                objetos[o.get("id")] = (malha, comps)
+                objetos[o.get("id")] = (malha, comps, (o.get("name") or "").strip())
             itens = [(it.get("objectid"), _matriz_3mf(it.get("transform")), _atributo(it, "path"))
                      for it in raiz.iter() if _nome_local(it.tag) == "item"]
             cache[chave] = (objetos, itens)
@@ -185,7 +199,7 @@ def _ler_3mf(caminho):
             objetos, _ = documento(path)
             if oid not in objetos:
                 return
-            malha, comps = objetos[oid]
+            malha, comps, _ = objetos[oid]
             if malha is not None:
                 t = _juntar(malha[0], malha[1])
                 if t is not None and len(t):
@@ -195,12 +209,15 @@ def _ler_3mf(caminho):
                 coletar(cpath or path, cid, mc @ matriz, nivel + 1)
 
         objetos, itens = documento(principal)
-        if itens:
-            for oid, m, ipath in itens:
-                coletar(ipath or principal, oid, m)
-        else:
-            for oid in objetos:
-                coletar(principal, oid, np.identity(4))
+        lista = itens if itens else [(oid, np.identity(4), None) for oid in objetos]
+        for oid, m, ipath in lista:
+            antes = sum(len(p) for p in partes)
+            coletar(ipath or principal, oid, m)
+            n = sum(len(p) for p in partes) - antes
+            if grupos is not None and n:
+                obj = documento(ipath or principal)[0].get(oid)
+                nome = obj[2] if obj else ""
+                grupos.append((nome or T("Parte {n}", n=len(grupos) + 1), n))
 
     if not partes:
         raise ValueError(T("Nenhuma peça encontrada dentro deste 3MF."))
@@ -360,13 +377,21 @@ class Modelo:
       pos = centro da peça na mesa (X, Y). A peça sempre fica apoiada na mesa.
     """
 
-    def __init__(self, tris, caminho, nome=None):
+    def __init__(self, tris, caminho, nome=None, nomes_partes=None, rotulos=None):
         self.caminho = caminho
         self.nome = nome or os.path.basename(caminho)
         self.original = tris
         self.versao = 0
         self.oculto = False   # escondida na lista "Peças na mesa"
+        self.nomes_partes = nomes_partes   # partes com nome que vieram do arquivo (3MF)
+        self.rotulos = rotulos
+        self._partes = None                # cache de dividir_em_partes (não muda ao mover/girar)
         self.restaurar()
+
+    def partes(self):
+        if self._partes is None:
+            self._partes = dividir_em_partes(self.original, self.nomes_partes, self.rotulos)
+        return self._partes
 
     def restaurar(self):
         pts = self.original.reshape(-1, 3)
@@ -433,8 +458,8 @@ class Modelo:
         return {"G": G, "mn": mn - d2, "mx": mx - d2, "dim": mx - mn}
 
 
-def raio_toca_triangulos(origem, direcao, tris):
-    """Distância até o primeiro triângulo atingido por um raio (ou None)."""
+def raio_toca_triangulos(origem, direcao, tris, com_indice=False):
+    """Distância até o primeiro triângulo atingido por um raio (ou None). com_indice: (distância, índice)."""
     o = origem.astype(np.float32)
     d = direcao.astype(np.float32)
     v0 = tris[:, 0]
@@ -451,7 +476,95 @@ def raio_toca_triangulos(origem, direcao, tris):
     v = (q * d).sum(1) * inv
     t = (e2 * q).sum(1) * inv
     acerto = ok & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 0)
-    return float(t[acerto].min()) if acerto.any() else None
+    if not acerto.any():
+        return None
+    if com_indice:
+        idx = np.flatnonzero(acerto)
+        k = idx[int(np.argmin(t[idx]))]
+        return float(t[k]), int(k)
+    return float(t[acerto].min())
+
+
+def rotacao_entre(a, b):
+    """Matriz que gira o vetor a até ficar apontando para b."""
+    a, b = _normalizar(np.asarray(a, float)), _normalizar(np.asarray(b, float))
+    v = np.cross(a, b)
+    c = float(np.dot(a, b))
+    if c < -0.999999:   # sentidos opostos: meia volta em torno de um eixo perpendicular
+        eixo = _normalizar(np.cross(a, [1.0, 0.0, 0.0]) if abs(a[0]) < 0.9 else np.cross(a, [0.0, 1.0, 0.0]))
+        return 2 * np.outer(eixo, eixo) - np.identity(3)
+    K = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+    return np.identity(3) + K + K @ K / (1 + c)
+
+
+# ---- separar um modelo em partes soltas ----
+LIMITE_PARTES = 300
+
+
+def _componentes(faces, nv):
+    """Rótulo do grupo conectado de cada vértice (vértices ligados por arestas ficam juntos)."""
+    rot = np.arange(nv, dtype=np.int64)
+    a = np.concatenate([faces[:, 0], faces[:, 1]])
+    b = np.concatenate([faces[:, 1], faces[:, 2]])
+    for _ in range(200):
+        ra, rb = rot[a], rot[b]
+        menor = np.minimum(ra, rb)
+        novo = rot.copy()
+        np.minimum.at(novo, ra, menor)
+        np.minimum.at(novo, rb, menor)
+        while True:   # cada vértice aponta direto para o "chefe" do grupo
+            prox = novo[novo]
+            if np.array_equal(prox, novo):
+                break
+            novo = prox
+        if np.array_equal(novo, rot):
+            break
+        rot = novo
+    return rot
+
+
+def dividir_em_partes(tris, nomes=None, rotulos=None, juntar_pedacinhos=True):
+    """
+    Lista de (nome ou None, índices dos triângulos) de cada parte solta do modelo.
+    Se o arquivo já nomeia as partes (3MF), usa essas. Pedacinhos minúsculos (sujeira do arquivo)
+    ficam junto da parte mais perto.
+    """
+    n = len(tris)
+    if n == 0:
+        return []
+    if rotulos is not None and nomes and len(np.unique(rotulos)) > 1:
+        return [(nomes[k], np.flatnonzero(rotulos == k)) for k in range(len(nomes)) if (rotulos == k).any()]
+    v = np.ascontiguousarray(tris.reshape(-1, 3).astype(np.float32) + np.float32(0.0))   # +0.0 junta -0.0 e 0.0
+    chave = v.view(np.dtype((np.void, 12))).ravel()
+    _, inv = np.unique(chave, return_inverse=True)
+    faces = inv.reshape(-1, 3)
+    rot_v = _componentes(faces, int(inv.max()) + 1)
+    _, rot = np.unique(rot_v[faces[:, 0]], return_inverse=True)
+    qtd = int(rot.max()) + 1
+    if qtd == 1:
+        return [(None, np.arange(n))]
+    ordem = np.argsort(rot, kind="stable")
+    inicios = np.flatnonzero(np.r_[True, np.diff(rot[ordem]) != 0])
+    mn = np.minimum.reduceat(tris.min(axis=1)[ordem], inicios)
+    mx = np.maximum.reduceat(tris.max(axis=1)[ordem], inicios)
+    contagem = np.diff(np.r_[inicios, n])
+    if juntar_pedacinhos:
+        diag = np.linalg.norm(mx - mn, axis=1)
+        total = float(np.linalg.norm(tris.reshape(-1, 3).max(0) - tris.reshape(-1, 3).min(0)))
+        pequeno = (diag < max(0.5, 0.02 * total)) | (contagem < 4)
+        if pequeno.any() and not pequeno.all():
+            grandes = np.flatnonzero(~pequeno)
+            centros = (mn + mx) / 2
+            destino = np.arange(qtd)
+            for k in np.flatnonzero(pequeno):
+                d = np.linalg.norm(centros[grandes] - centros[k], axis=1)
+                destino[k] = grandes[int(np.argmin(d))]
+            rot = destino[rot]
+    ordem = np.argsort(rot, kind="stable")
+    cortes = np.flatnonzero(np.diff(rot[ordem]) != 0) + 1
+    partes = np.split(ordem, cortes)
+    partes.sort(key=lambda idx: -len(idx))
+    return [(None, idx) for idx in partes]
 
 
 # ---- várias peças + desfazer/refazer ----
@@ -462,8 +575,31 @@ class Cena:
     def __init__(self):
         self.pecas = []
         self.selecionada = None
+        self.extras = []        # outras peças selecionadas junto (Ctrl + clique)
         self._desfazer = []
         self._refazer = []
+
+    def grupo(self):
+        """A peça selecionada mais as outras marcadas com Ctrl + clique."""
+        if self.selecionada is None:
+            return []
+        return [self.selecionada] + [m for m in self.extras if m is not self.selecionada and m in self.pecas]
+
+    def selecionar(self, modelo, somar=False):
+        if modelo is None:
+            self.extras = []
+            return
+        if not somar:
+            self.selecionada, self.extras = modelo, []
+            return
+        grupo = self.grupo()
+        if modelo in grupo:            # Ctrl + clique de novo: tira do grupo
+            grupo = [m for m in grupo if m is not modelo]
+            if grupo:
+                self.selecionada, self.extras = grupo[0], grupo[1:]
+            return
+        self.extras = grupo
+        self.selecionada = modelo
 
     def estado(self):
         return ([(m, m.R.copy(), m.S.copy(), m.pos.copy()) for m in self.pecas], self.selecionada)
@@ -483,6 +619,7 @@ class Cena:
                 m.R, m.S, m.pos = R.copy(), S.copy(), pos.copy()
                 m.recalcular()
         self.selecionada = sel if any(sel is m for m in self.pecas) else (self.pecas[0] if self.pecas else None)
+        self.extras = [m for m in self.extras if any(m is p for p in self.pecas)]
 
     def desfazer(self):
         if not self._desfazer:
@@ -512,11 +649,16 @@ class Cena:
             modelo.definir(pos=np.array([mx[0] + folga + modelo.dim[0] / 2, 0.0]))
         self.pecas.append(modelo)
         self.selecionada = modelo
+        self.extras = []
 
     def remover(self, modelo):
         self.pecas = [m for m in self.pecas if m is not modelo]
+        self.extras = [m for m in self.extras if m is not modelo]
         if self.selecionada is modelo:
-            self.selecionada = self.pecas[-1] if self.pecas else None
+            if self.extras:
+                self.selecionada = self.extras.pop(0)
+            else:
+                self.selecionada = self.pecas[-1] if self.pecas else None
 
     def organizar(self, largura, folga=5.0):
         """Espalha as peças em fileiras, sem encostar uma na outra, centralizadas na mesa."""
@@ -715,7 +857,7 @@ MESA_PADRAO = (220.0, 220.0, 250.0)
 FORMATOS_EXPORTAR = {"stl": "STL (.stl)…", "3mf": "3MF (.3mf)…", "obj": "OBJ (.obj)…", "ply": "PLY (.ply)…"}   # mesa genérica (largura, profundidade, altura em mm)   # nome do programa (não se traduz)
 # as pastas de dados e as configurações continuam com o nome antigo "VisualizadorSTL"
 # para quem atualizar não perder o cache de miniaturas nem as preferências
-VERSAO = "1.9"
+VERSAO = "1.10"
 COR_DESTAQUE = "#00ae9b"
 CORES_EIXOS = ((0.95, 0.32, 0.32), (0.36, 0.86, 0.36), (0.38, 0.58, 1.0))
 COR_HOVER = (1.0, 0.85, 0.2)
@@ -994,6 +1136,7 @@ class Visor(QOpenGLWidget):
     selecao_mudou = Signal()
     ferramenta_mudou = Signal()    # ligou ou desligou mover, girar, escalar ou medir
     menu_pedido = Signal(object)   # posição global do clique direito
+    face_escolhida = Signal(object, object)   # peça, normal da face clicada (ferramenta "Face na mesa")
 
     def __init__(self, cena, parent=None):
         super().__init__(parent)
@@ -1013,6 +1156,9 @@ class Visor(QOpenGLWidget):
         self._hover = None
         self._arr = None      # arrasto de controle em andamento
         self._prev = None     # prévia da peça selecionada durante o arrasto
+        self._prev_extra = {}  # prévia das outras peças do grupo (Ctrl + clique)
+        self._face = None      # faces destacadas pela ferramenta "Face na mesa"
+        self._clique_vazio = False
         self._novo = None
         self._medidas = []
         self._sem_controles = False
@@ -1029,7 +1175,8 @@ class Visor(QOpenGLWidget):
         return self.cena.selecionada
 
     # ---- botões por cima do 3D ----
-    NOMES_FERRAMENTAS = {"mover": "Mover", "girar": "Rotacionar", "escala": "Escalar", "medir": "Medir distância"}
+    NOMES_FERRAMENTAS = {"mover": "Mover", "girar": "Rotacionar", "escala": "Escalar", "medir": "Medir distância",
+                         "face": "Face na mesa: clique numa face da peça"}
 
     def _montar_sobreposicoes(self):
         self.dica = QLabel(T("Arraste um modelo 3D para cá\n(.stl  .3mf  .obj  .ply  .zip)\nou use  “Abrir…”"), self)
@@ -1070,7 +1217,40 @@ class Visor(QOpenGLWidget):
         self.lb_medida.setObjectName("bolha")
         self.lb_medida.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.lb_medida.hide()
+
+        # aviso "este modelo tem N partes soltas · Separar"
+        self.aviso_partes = QFrame(self)
+        self.aviso_partes.setObjectName("barra3d")
+        lay = QHBoxLayout(self.aviso_partes)
+        lay.setContentsMargins(14, 6, 6, 6)
+        lay.setSpacing(8)
+        ic = QLabel()
+        ic.setPixmap(icone_mesa("separar").pixmap(18, 18))
+        lay.addWidget(ic)
+        self.lb_aviso_partes = QLabel("")
+        lay.addWidget(self.lb_aviso_partes)
+        self.b_aviso_separar = QPushButton(T("Separar"))
+        self.b_aviso_separar.setObjectName("principal")
+        self.b_aviso_separar.setCursor(Qt.CursorShape.PointingHandCursor)
+        lay.addWidget(self.b_aviso_separar)
+        b = QToolButton()
+        b.setText("✕")
+        b.setToolTip(T("Fechar"))
+        b.clicked.connect(self.aviso_partes.hide)
+        lay.addWidget(b)
+        self.aviso_partes.hide()
         self._atualizar_barras()
+
+    def mostrar_aviso_partes(self, texto):
+        self.lb_aviso_partes.setText(texto)
+        self.aviso_partes.adjustSize()
+        self._posicionar_aviso()
+        self.aviso_partes.show()
+        self.aviso_partes.raise_()
+
+    def _posicionar_aviso(self):
+        a = self.aviso_partes
+        a.move((self.width() - a.width()) // 2, self.height() - a.height() - 58)
 
     def _atualizar_barras(self):
         if self.ferramenta:
@@ -1110,6 +1290,7 @@ class Visor(QOpenGLWidget):
         self.barra_vistas.adjustSize()
         self.barra_vistas.move(self.width() - self.barra_vistas.width() - 12, 12)
         self._posicionar_medida()
+        self._posicionar_aviso()
 
     def definir_ferramenta(self, k):
         if k in ("mover", "girar", "escala") and self.sel is None:
@@ -1118,6 +1299,7 @@ class Visor(QOpenGLWidget):
             k = None
         if k != "medir":
             self._medidas = []
+        self._face = None
         self.ferramenta = k
         self._hover = None
         self._atualizar_barras()
@@ -1128,6 +1310,8 @@ class Visor(QOpenGLWidget):
     def atualizar(self, enquadrar=False, manter_medidas=False):
         """Chamar depois de qualquer mudança nas peças."""
         self._prev = self._novo = self._arr = None
+        self._prev_extra = {}
+        self._face = None
         self.dica.setVisible(not self.cena.pecas)
         if not manter_medidas:
             self._medidas = []
@@ -1143,7 +1327,15 @@ class Visor(QOpenGLWidget):
         m = self.sel if m is None else m
         if m is self.sel and self._prev is not None:
             return self._prev["mn"], self._prev["mx"]
+        p = self._prev_extra.get(id(m))
+        if p is not None:
+            return p["mn"], p["mx"]
         return m.mn, m.mx
+
+    def _caixa_grupo(self):
+        """Caixa em volta de todas as peças selecionadas (os controles ficam no centro dela)."""
+        caixas = [self._caixa(m) for m in self.cena.grupo()]
+        return np.min([c[0] for c in caixas], axis=0), np.max([c[1] for c in caixas], axis=0)
 
     def fora_da_mesa(self, mn, mx):
         w, d, h = self.mesa
@@ -1203,19 +1395,31 @@ class Visor(QOpenGLWidget):
         t = (z - o[2]) / d[2]
         return None if t <= 0 else o + d * t
 
-    def _tocar(self, m):
-        """Qual peça está embaixo do mouse, e em que ponto."""
+    def _tocar(self, m, com_indice=False):
+        """Qual peça está embaixo do mouse, e em que ponto (e qual triângulo, se com_indice)."""
         o, d = self._raio_mouse(m, self._mvp())
         melhor = None
         for peca in self.cena.pecas:
             if getattr(peca, "oculto", False):
                 continue
-            t = raio_toca_triangulos(o, d, peca.atual)
-            if t is not None and (melhor is None or t < melhor[0]):
-                melhor = (t, peca)
+            r = raio_toca_triangulos(o, d, peca.atual, com_indice=True)
+            if r is not None and (melhor is None or r[0] < melhor[0]):
+                melhor = (r[0], peca, r[1])
         if melhor is None:
             return None
+        if com_indice:
+            return melhor[1], o + d * melhor[0], melhor[2]
         return melhor[1], o + d * melhor[0]
+
+    def _faces_planas(self, peca, k):
+        """Triângulos da mesma face plana do triângulo k (mesma direção e mesmo plano)."""
+        n = peca.normais[k]
+        p0 = peca.atual[k, 0]
+        mesma = (peca.normais @ n > 0.9995) & (np.abs((peca.atual[:, 0] - p0) @ n) < 0.05)
+        idx = np.flatnonzero(mesma)
+        if len(idx) > 60000:
+            idx = np.array([k])
+        return peca.atual[idx], n.copy()
 
     def enquadrar(self):
         mn, mx = self.cena.limites()
@@ -1395,7 +1599,7 @@ class Visor(QOpenGLWidget):
             return
         vbo, qtd = e[2], e[3]
         r, g, b, _ = self.cor.getRgbF()
-        if len(self.cena.pecas) > 1 and m is not self.sel and not self._sem_controles:
+        if len(self.cena.pecas) > 1 and not any(m is q for q in self.cena.grupo()) and not self._sem_controles:
             r, g, b = r * 0.72, g * 0.72, b * 0.72    # as não selecionadas ficam um pouco mais escuras
         mn, mx = self._caixa(m)
         if self.mostrar_mesa and self.fora_da_mesa(mn, mx):
@@ -1405,6 +1609,8 @@ class Visor(QOpenGLWidget):
         gl.glPushMatrix()
         if m is self.sel and self._prev is not None:
             gl.glMultMatrixf(np.ascontiguousarray(self._prev["G"].T, dtype=np.float32))
+        elif id(m) in self._prev_extra:
+            gl.glMultMatrixf(np.ascontiguousarray(self._prev_extra[id(m)]["G"].T, dtype=np.float32))
 
         gl.glEnableClientState(gl.GL_VERTEX_ARRAY)
         gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo[0])
@@ -1452,13 +1658,25 @@ class Visor(QOpenGLWidget):
         gl.glEnd()
 
     def _desenhar_selecao(self):
+        if self._face is not None:   # face destacada pela ferramenta "Face na mesa"
+            gl.glDisable(gl.GL_LIGHTING)
+            gl.glEnable(gl.GL_POLYGON_OFFSET_FILL)
+            gl.glPolygonOffset(-1.0, -1.0)
+            gl.glColor3f(*COR_HOVER)
+            gl.glBegin(gl.GL_TRIANGLES)
+            for t in self._face[0]:
+                for p in t:
+                    gl.glVertex3f(*p)
+            gl.glEnd()
+            gl.glDisable(gl.GL_POLYGON_OFFSET_FILL)
         if self.sel is None or len(self.cena.pecas) < 2 or self.ferramenta == "escala":
             return
         gl.glDisable(gl.GL_LIGHTING)
         gl.glColor3f(*COR_HOVER)
         gl.glLineWidth(1.5)
-        mn, mx = self._caixa()
-        self._linhas_caixa(mn, mx)
+        for m in self.cena.grupo():
+            mn, mx = self._caixa(m)
+            self._linhas_caixa(mn, mx)
         gl.glLineWidth(1.0)
 
     def _desenhar_medidas(self):
@@ -1491,7 +1709,7 @@ class Visor(QOpenGLWidget):
         """Lista dos controles da peça selecionada: (tipo, id, pontos)."""
         if self.sel is None or self.ferramenta not in ("mover", "girar", "escala"):
             return []
-        mn, mx = self._caixa()
+        mn, mx = self._caixa_grupo()
         c, h = (mn + mx) / 2, (mx - mn) / 2
         R = self._raio_controle(h)
         E = np.identity(3)
@@ -1552,7 +1770,7 @@ class Visor(QOpenGLWidget):
             return
         gl.glDisable(gl.GL_DEPTH_TEST)
         gl.glDisable(gl.GL_LIGHTING)
-        mn, mx = self._caixa()
+        mn, mx = self._caixa_grupo()
         c = (mn + mx) / 2
         for tipo, ident, pts in alcas:
             cor = self._cor_alca(ident)
@@ -1639,9 +1857,14 @@ class Visor(QOpenGLWidget):
     def _iniciar_arrasto(self, ident, m, z_plano=None):
         mod = self.sel
         mvp = self._mvp()
+        gmn, gmx = self._caixa_grupo()
         a = {"id": ident, "m0": m, "mvp": mvp, "olho": self._olho(), "R0": mod.R.copy(),
-             "S0": mod.S.copy(), "pos0": mod.pos.copy(), "mn": mod.mn.copy(), "mx": mod.mx.copy(),
-             "z": z_plano, "acum": 0.0, "ang_ult": None}
+             "S0": mod.S.copy(), "pos0": mod.pos.copy(), "mn": gmn.copy(), "mx": gmx.copy(),
+             "z": z_plano, "acum": 0.0, "ang_ult": None,
+             # outras peças do grupo: (peça, R, S, pos, centro)
+             "extras": [(q, q.R.copy(), q.S.copy(), q.pos.copy(), (q.mn + q.mx) / 2)
+                        for q in self.cena.grupo()[1:]]}
+        a["centro0"] = (mod.mn + mod.mx) / 2
         c = (mod.mn + mod.mx) / 2
         if ident == "mxy":
             a["z"] = c[2]
@@ -1664,6 +1887,8 @@ class Visor(QOpenGLWidget):
         E = np.identity(3)
         R2, S2, pos2 = a["R0"], a["S0"].copy(), a["pos0"].copy()
         texto = ""
+        giro = None                    # rotação aplicada (para levar o grupo junto)
+        fator = None                   # escala nos eixos X, Y, Z da mesa
 
         if ident in ("m0", "m1"):
             w = int(ident[1])
@@ -1691,13 +1916,15 @@ class Visor(QOpenGLWidget):
             graus = a["acum"] * sinal
             if not shift:
                 graus = round(graus / 5) * 5     # de 5 em 5 graus (Shift = livre)
-            R2 = matriz_rotacao(w, graus) @ a["R0"]
+            giro = matriz_rotacao(w, graus)
+            R2 = giro @ a["R0"]
             texto = f"{'XYZ'[w]}: {num(graus, 0)}°"
         elif ident == "su":
             pc = self._tela(c, mvp)
             if pc is not None:
                 f = np.linalg.norm(m - pc) / max(np.linalg.norm(a["m0"] - pc), 1.0)
                 S2 = a["S0"] * max(f, 0.001)
+                fator = np.full(3, max(f, 0.001))
         elif ident.startswith("s"):
             w = int(ident[1])
             sg = 1.0 if ident[2] == "+" else -1.0
@@ -1706,8 +1933,37 @@ class Visor(QOpenGLWidget):
             f = max(hw + andou, hw * 0.001) / hw
             if self.manter_proporcao:
                 S2 = a["S0"] * f
+                fator = np.full(3, f)
             else:
                 S2[mod.eixo_local(w, a["R0"])] *= f
+                fator = np.ones(3)
+                fator[w] = f
+
+        # grupo (Ctrl + clique): as outras peças andam, giram e crescem junto, em volta do centro do grupo
+        self._prev_extra = {}
+        extras_novos = []
+        if a["extras"]:
+            def levar(R0, S0, p0, centro):
+                if giro is not None:
+                    novo_c = c + giro @ (centro - c)
+                    return giro @ R0, S0, p0 + (novo_c - centro)[:2]
+                if fator is not None:
+                    if np.allclose(fator, fator[0]):
+                        S = S0 * fator[0]
+                    else:   # só um eixo da mesa: estica o eixo da peça que está alinhado com ele
+                        w_mesa = int(np.argmax(np.abs(fator - 1)))
+                        S = S0.copy()
+                        S[int(np.argmax(np.abs(R0[w_mesa, :])))] *= fator[w_mesa]
+                    novo_c = c + fator * (centro - c)
+                    return R0, S, p0 + (novo_c - centro)[:2]
+                return R0, S0, p0 + (pos2 - a["pos0"])
+            R2, S2, pos2 = levar(a["R0"], a["S0"], a["pos0"], a["centro0"]) if (giro is not None or fator is not None) \
+                else (R2, S2, pos2)
+            for q, R0, S0, p0, centro in a["extras"]:
+                novo = levar(R0, S0, p0, centro)
+                self._prev_extra[id(q)] = q.previa(*novo)
+                extras_novos.append((q, novo))
+        a["extras_novos"] = extras_novos
 
         self._prev = mod.previa(R2, S2, pos2)
         self._novo = (R2, S2, pos2)
@@ -1732,9 +1988,12 @@ class Visor(QOpenGLWidget):
             try:
                 self.cena.registrar()
                 self.sel.definir(*novo)
+                for q, valores in (self._arr or {}).get("extras_novos", []):
+                    q.definir(*valores)
             finally:
                 QApplication.restoreOverrideCursor()
         self._arr = self._prev = self._novo = None
+        self._prev_extra = {}
         self.lb_arrasto.hide()
         if novo is not None:
             self._medidas = []
@@ -1757,7 +2016,15 @@ class Visor(QOpenGLWidget):
             if alca:
                 self._iniciar_arrasto(alca, m)
                 return
+        if self.ferramenta == "face":
+            toque = self._tocar(m, com_indice=True)
+            if toque is not None:
+                peca, _, k = toque
+                self._botao = None
+                self.face_escolhida.emit(peca, self._faces_planas(peca, k)[1])
+            return
         toque = self._tocar(m)
+        self._clique_vazio = toque is None
         if self.ferramenta == "medir":
             if toque is not None:
                 if len(self._medidas) >= 2:
@@ -1769,15 +2036,33 @@ class Visor(QOpenGLWidget):
             return
         if toque is not None:
             peca, ponto = toque
-            if peca is not self.sel:
-                self.cena.selecionada = peca
+            if e.modifiers() & Qt.KeyboardModifier.ControlModifier:   # Ctrl + clique: soma ou tira do grupo
+                self.cena.selecionar(peca, somar=True)
+                self._botao = None
                 self.selecao_mudou.emit()
                 self.update()
-            if self.ferramenta == "mover":   # clicar e arrastar a própria peça
-                self._iniciar_arrasto("corpo", m, z_plano=float(ponto[2]))
-                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                return
+            grupo = self.cena.grupo()
+            if any(peca is q for q in grupo):
+                if peca is not self.sel:   # clicou noutra peça do grupo: ela vira a principal
+                    self.cena.selecionada = peca
+                    self.cena.extras = [q for q in grupo if q is not peca]
+                    self.selecao_mudou.emit()
+                    self.update()
+            elif peca is not self.sel or self.cena.extras:
+                self.cena.selecionar(peca)
+                self.selecao_mudou.emit()
+                self.update()
+            # botão esquerdo numa peça: arrastar move a peça (com qualquer ferramenta, ou nenhuma)
+            self._iniciar_arrasto("corpo", m, z_plano=float(ponto[2]))
 
     def mouseReleaseEvent(self, e):
+        if (e.button() == Qt.MouseButton.LeftButton and self._arr is None and self._clique_vazio
+                and not self._moveu and self.cena.extras):
+            self.cena.extras = []   # clique no vazio: desfaz o grupo
+            self.selecao_mudou.emit()
+            self.update()
+        self._clique_vazio = False
         if self._arr is not None:
             self._terminar_arrasto()
             self.unsetCursor()
@@ -1785,8 +2070,8 @@ class Visor(QOpenGLWidget):
             # clique direito sem arrastar: seleciona o que está embaixo e abre o menu
             p = e.position()
             toque = self._tocar(np.array([p.x(), p.y()])) if self.cena.pecas else None
-            if toque is not None and toque[0] is not self.sel:
-                self.cena.selecionada = toque[0]
+            if toque is not None and not any(toque[0] is q for q in self.cena.grupo()):
+                self.cena.selecionar(toque[0])
                 self.selecao_mudou.emit()
                 self.update()
             self._botao = None
@@ -1798,10 +2083,22 @@ class Visor(QOpenGLWidget):
         p = e.position()
         m = np.array([p.x(), p.y()])
         if self._arr is not None:
+            if self._arr["id"] == "corpo" and not self._moveu:
+                ini = self._inicio_clique   # um clique sem arrastar só seleciona, não mexe
+                if abs(p.x() - ini.x()) + abs(p.y() - ini.y()) < 5:
+                    return
+                self._moveu = True
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
             shift = bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
             self._arrastar(m, shift)
             return
         if self._botao is None:   # só passando o mouse: destacar controle
+            if self.ferramenta == "face":
+                toque = self._tocar(m, com_indice=True)
+                self._face = self._faces_planas(toque[0], toque[2]) if toque is not None else None
+                self.setCursor(Qt.CursorShape.PointingHandCursor if toque is not None else Qt.CursorShape.ArrowCursor)
+                self.update()
+                return
             if self.ferramenta in ("mover", "girar", "escala"):
                 alca = self._alca_sob_mouse(m)
                 if alca != self._hover:
@@ -1821,10 +2118,12 @@ class Visor(QOpenGLWidget):
             self._moveu = True
         dx, dy = p.x() - self._ultimo.x(), p.y() - self._ultimo.y()
         self._ultimo = p
-        if self._botao == Qt.MouseButton.LeftButton:
+        deslocar = (self._botao == Qt.MouseButton.MiddleButton
+                    or bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+        if not deslocar:   # esquerdo no vazio ou direito: girar a mesa
             self.yaw -= dx * 0.4
             self.pitch = max(-89.0, min(89.0, self.pitch + dy * 0.4))
-        else:  # botão direito ou do meio: arrastar a vista
+        else:  # botão do meio (ou Shift + arrastar): deslocar a vista
             olho = self._olho()
             f = _normalizar(self.alvo - olho)
             s = _normalizar(np.cross(f, np.array([0.0, 0.0, 1.0])))
@@ -3224,14 +3523,15 @@ class PainelArquivos(QFrame, NavegadorPastas):
         self.abas.tabCloseRequested.connect(self.fechar_aba)
         self.abas.tabBarDoubleClicked.connect(lambda _i: self.bib.maximizar(self))
         self.abas.tabMoved.connect(lambda *_: self.bib.salvar_estado_depois())
-        linha.addWidget(self.abas, 1)
+        linha.addWidget(self.abas, 0)
         b = QToolButton()
         b.setText("+")
         b.setObjectName("mais_aba")
         b.setToolTip(T("Nova aba (Ctrl+T)"))
         b.clicked.connect(lambda: self.nova_aba())
         linha.addWidget(b)
-        linha.addStretch(0)
+        linha.addStretch(1)
+        self.linha_abas = linha
         cv.addLayout(linha)
 
         # endereço: voltar, avançar, pasta de cima, caminho, atualizar e busca
@@ -3769,6 +4069,29 @@ def _icone_mesa(nome, cor="#e6e6e6"):
             linha(x1, y1, x2, y2)
         p.setBrush(QColor(cor))
         p.drawEllipse(QRectF(8.6, 8.6, 2.8, 2.8))
+    elif nome == "separar":
+        p.drawRoundedRect(QRectF(2, 6, 6.5, 8), 1.2, 1.2)
+        p.drawRoundedRect(QRectF(11.5, 6, 6.5, 8), 1.2, 1.2)
+        linha(10, 2, 10, 4.5)
+        linha(10, 15.5, 10, 18)
+    elif nome == "juntar":
+        p.drawRoundedRect(QRectF(3, 5, 14, 10), 1.5, 1.5)
+        linha(10, 5, 10, 15)
+        linha(6, 10, 8.3, 10)
+        ponta(8.3, 10, 1, 0, 2.2)
+        linha(14, 10, 11.7, 10)
+        ponta(11.7, 10, -1, 0, 2.2)
+    elif nome == "face":
+        caminho = QPainterPath()
+        caminho.moveTo(4, 7)
+        caminho.lineTo(10, 3.5)
+        caminho.lineTo(16, 7)
+        caminho.lineTo(10, 10.5)
+        caminho.closeSubpath()
+        p.drawPath(caminho)
+        linha(10, 10.5, 10, 13)
+        ponta(10, 13, 0, 1, 2.4)
+        linha(2.5, 17, 17.5, 17)
     elif nome == "organizar":
         for x, y in ((3, 3), (11, 3), (3, 11), (11, 11)):
             p.drawRoundedRect(QRectF(x, y, 6, 6), 1.2, 1.2)
@@ -4309,7 +4632,28 @@ class Biblioteca(QWidget):
             s.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             s.activated.connect(funcao)
 
+    def definir_canto(self, widget):
+        """Põe um widget no canto de cima, à direita das abas (a troca Biblioteca / Visualizador)."""
+        self._canto = widget
+        widget.setParent(self.topo)
+        widget.adjustSize()
+        for p in self.paineis:
+            p.linha_abas.setContentsMargins(0, 0, widget.sizeHint().width() + 12, 0)
+        self.topo.installEventFilter(self)
+        self._posicionar_canto()
+        widget.show()
+
+    def _posicionar_canto(self):
+        w = getattr(self, "_canto", None)
+        if w is not None:
+            w.adjustSize()
+            w.move(self.topo.width() - w.width() - 10, 5)
+            w.raise_()
+
     def eventFilter(self, obj, ev):
+        if obj is getattr(self, "topo", None) and ev.type() == QEvent.Type.Resize:
+            self._posicionar_canto()
+            return False
         # botão do meio numa pasta da esquerda = abrir na próxima janela
         if ev.type() == QEvent.Type.MouseButtonRelease and ev.button() == Qt.MouseButton.MiddleButton:
             if obj is self.arvore.viewport():
@@ -4338,6 +4682,8 @@ class Biblioteca(QWidget):
         p.local_mudou.connect(lambda q=p: self._atualizar_status() if q is self.ativo else None)
         p.selecao_mudou.connect(lambda q=p: self._selecao_mudou(q))
         self.pilha_topo.addWidget(p.cabecalho)
+        if getattr(self, "_canto", None) is not None:
+            p.linha_abas.setContentsMargins(0, 0, self._canto.sizeHint().width() + 12, 0)
         p.hide()
         self.paineis.append(p)
         return p
@@ -5765,9 +6111,10 @@ class Janela(QMainWindow):
                 b.clicked.connect(lambda _=False: funcao())
             le.addWidget(b)
             return b
-        cmd_topo(T("Abrir"), "pasta", T("Abrir modelos, substituindo os da mesa (Ctrl+O)"), self.abrir_dialogo)
-        cmd_topo(T("Adicionar à mesa"), "mais", T("Adicionar modelos à mesa, mantendo os atuais (Ctrl+I)"),
-                 self.importar_dialogo)
+        b_abrir = cmd_topo(T("Abrir"), "pasta", T("Abrir modelos, substituindo os da mesa (Ctrl+O)"),
+                           self.abrir_dialogo)
+        b_adicionar = cmd_topo(T("Adicionar à mesa"), "mais", T("Adicionar modelos à mesa, mantendo os atuais (Ctrl+I)"),
+                               self.importar_dialogo)
         self.b_exportar = cmd_topo(T("Exportar"), "colar", T("Salvar a mesa em STL, 3MF, OBJ ou PLY"))
         self.b_exportar.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(self.b_exportar)
@@ -5778,6 +6125,11 @@ class Janela(QMainWindow):
                 a.setShortcutVisibleInContextMenu(True)
         self.b_exportar.setMenu(menu)
         self._controles_cena.append(self.b_exportar)
+        # Abrir, Adicionar e Exportar só aparecem no Visualizador (na Biblioteca não servem para nada)
+        self._topo_visualizador = [sep, b_abrir, b_adicionar, self.b_exportar]
+        self._barra_topo = topo
+        esquerda.setFixedWidth(esquerda.sizeHint().width())   # os botões do meio não pulam de lugar
+        self.paginas.currentChanged.connect(self._pagina_mudou)
         lt.addWidget(esquerda)
         lt.addStretch(1)
         self.grupo_paginas = QButtonGroup(self)
@@ -5796,6 +6148,23 @@ class Janela(QMainWindow):
         lt.addWidget(espaco)
         self.botoes_pagina[self.PAG_VISUALIZADOR].setChecked(True)
 
+        troca = QWidget()
+        troca.setObjectName("troca_tela")
+        tl = QHBoxLayout(troca)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setSpacing(6)
+        b = QPushButton(T("Biblioteca"))
+        b.setCheckable(True)
+        b.setChecked(True)
+        b.setMinimumWidth(100)
+        b.clicked.connect(lambda _=False, x=b: x.setChecked(True))
+        tl.addWidget(b)
+        b = QPushButton(T("Visualizador"))
+        b.setMinimumWidth(100)
+        b.clicked.connect(lambda _=False: self._ir_para(self.PAG_VISUALIZADOR))
+        tl.addWidget(b)
+        self.biblioteca.definir_canto(troca)
+
         central = QWidget()
         vc = QVBoxLayout(central)
         vc.setContentsMargins(0, 0, 0, 0)
@@ -5805,8 +6174,8 @@ class Janela(QMainWindow):
         self.setCentralWidget(central)
 
         self.statusBar().showMessage(T(
-            "Botão esquerdo: orbitar   ·   Botão direito: menu (arrastar: deslocar)   ·   Roda: zoom   ·   "
-            "F: ajustar à tela   ·   Ctrl+Z / Ctrl+Y: desfazer / refazer"))
+            "Esquerdo na peça: mover   ·   Direito: girar a mesa (clique: menu)   ·   Meio ou Shift: deslocar   ·   "
+            "Roda: zoom   ·   F: ajustar à tela"))
 
         self._atalho(QKeySequence.StandardKey.Open, self.abrir_dialogo)
         self._atalho(QKeySequence("Ctrl+I"), self.importar_dialogo)
@@ -5816,6 +6185,14 @@ class Janela(QMainWindow):
         self._atalho(QKeySequence("R"), lambda: self._alternar_ferramenta("girar"))
         self._atalho(QKeySequence("S"), lambda: self._alternar_ferramenta("escala"))
         self._atalho(QKeySequence("D"), lambda: self._alternar_ferramenta("medir"))
+        self._atalho(QKeySequence("L"), lambda: self._alternar_ferramenta("face"))
+        self._atalho(QKeySequence("Ctrl+Shift+S"), self.separar_objeto)
+        self._atalho(QKeySequence("Ctrl+J"), self.juntar_objetos)
+        s = QShortcut(QKeySequence("Ctrl+A"), self.visor)
+        s.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        s.activated.connect(self.selecionar_tudo)
+        self.visor.face_escolhida.connect(self._deitar_face)
+        self.visor.b_aviso_separar.clicked.connect(lambda _=False: self._separar_do_aviso())
         self._atalho(QKeySequence("Esc"), lambda: self.visor.definir_ferramenta(None))
         self._atalho([QKeySequence("Ctrl+Z")], self.desfazer)
         self._atalho([QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")], self.refazer)
@@ -5918,6 +6295,10 @@ class Janela(QMainWindow):
     def _alternar_ferramenta(self, k):
         if self._no_visualizador():
             self.visor.definir_ferramenta(None if self.visor.ferramenta == k else k)
+
+    def _pagina_mudou(self, pagina):
+        # na Biblioteca a barra de cima some e a janela sobe; a troca de tela fica no canto das abas
+        self._barra_topo.setVisible(pagina == self.PAG_VISUALIZADOR)
 
     def _ir_para(self, pagina):
         self.paginas.setCurrentIndex(pagina)
@@ -6218,10 +6599,11 @@ class Janela(QMainWindow):
         self.lista_objetos = QListWidget()
         self.lista_objetos.setObjectName("lista_pecas")
         self.lista_objetos.setIconSize(QSize(40, 40))
-        self.lista_objetos.currentRowChanged.connect(self._mudou_selecao)
+        self.lista_objetos.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.lista_objetos.itemSelectionChanged.connect(self._lista_selecao)
         self.lista_objetos.itemChanged.connect(self._peca_marcada)
         v.addWidget(self.lista_objetos, 1)
-        dica = QLabel(T("Desmarque uma peça para escondê-la na mesa"))
+        dica = QLabel(T("Desmarque uma peça para escondê-la na mesa. Ctrl + clique seleciona várias."))
         dica.setObjectName("fraco")
         dica.setWordWrap(True)
         v.addWidget(dica)
@@ -6253,8 +6635,19 @@ class Janela(QMainWindow):
         linha.addWidget(b_dup)
         linha.addWidget(b_rem)
         v.addLayout(linha)
+        linha = QHBoxLayout()
+        linha.setSpacing(8)
+        self.b_separar = QPushButton(icone_mesa("separar"), T("Separar"))
+        self.b_separar.setToolTip(T("Separar em partes") + "  (Ctrl+Shift+S)")
+        self.b_separar.clicked.connect(lambda _=False: self.separar_objeto())
+        self.b_juntar = QPushButton(icone_mesa("juntar"), T("Juntar"))
+        self.b_juntar.setToolTip(T("Juntar peças selecionadas") + "  (Ctrl+J)")
+        self.b_juntar.clicked.connect(lambda _=False: self.juntar_objetos())
+        linha.addWidget(self.b_separar)
+        linha.addWidget(self.b_juntar)
+        v.addLayout(linha)
         self._controles_cena.append(b_org)
-        self._controles_objeto += [b_dup, b_rem]
+        self._controles_objeto += [b_dup, b_rem, self.b_separar]
         return pagina
 
     def _montar_aba_biblioteca(self):
@@ -6428,7 +6821,8 @@ class Janela(QMainWindow):
         m = self.sel
         if m is None:
             return
-        novo = Modelo(m.original, m.caminho, m.nome)
+        novo = Modelo(m.original, m.caminho, m.nome, m.nomes_partes, m.rotulos)
+        novo._partes = m._partes
         novo.definir(R=m.R.copy(), S=m.S.copy())
         self.cena.registrar()
         self.cena.adicionar(novo)
@@ -6482,9 +6876,12 @@ class Janela(QMainWindow):
         ("Visualizador", (
             ("Ctrl+O", "Abrir"), ("Ctrl+I", "Adicionar à mesa"), ("Ctrl+E", "Exportar"),
             ("Ctrl+Z / Ctrl+Y", "Desfazer / refazer"), ("Del", "Remover o objeto selecionado"),
-            ("M · R · S", "Mover · girar · escalar"), ("D", "Medir"), ("F", "Ajustar à tela"),
-            ("Esc", "Soltar a ferramenta"), ("Botão esquerdo", "Orbitar"),
-            ("Botão direito", "Menu (arrastar: deslocar)"), ("Roda do mouse", "Zoom"))),
+            ("M · R · S", "Mover · girar · escalar"), ("D", "Medir"), ("L", "Face na mesa"),
+            ("Ctrl + clique · Ctrl+A", "Selecionar várias peças · todas"),
+            ("Ctrl+Shift+S · Ctrl+J", "Separar em partes · juntar peças"), ("F", "Ajustar à tela"),
+            ("Esc", "Soltar a ferramenta"), ("Esquerdo na peça", "Arrastar: mover a peça"),
+            ("Botão direito", "Arrastar: girar a mesa · clique: menu"),
+            ("Botão do meio · Shift + arrastar", "Deslocar a vista"), ("Roda do mouse", "Zoom"))),
         ("Biblioteca", (
             ("Ctrl+C · Ctrl+X · Ctrl+V", "Copiar · recortar · colar"), ("Ctrl+D", "Duplicar"), ("F2", "Renomear"),
             ("Del", "Mandar para a Lixeira"), ("Ctrl+Z", "Desfazer"), ("Ctrl+Shift+N", "Nova pasta"),
@@ -6636,11 +7033,12 @@ class Janela(QMainWindow):
             return
 
         for chave, texto, tecla in (("mover", T("Mover"), "M"), ("girar", T("Rotacionar"), "R"),
-                                    ("escala", T("Escalar"), "S"), ("medir", T("Medir distância"), "D")):
+                                    ("escala", T("Escalar"), "S"), ("medir", T("Medir distância"), "D"),
+                                    ("face", T("Face na mesa"), "L")):
             a = menu.addAction(f"{texto}\t{tecla}")
             a.setCheckable(True)
             a.setChecked(self.visor.ferramenta == chave)
-            a.setEnabled(sel or chave == "medir")
+            a.setEnabled(sel or chave in ("medir", "face"))
             a.triggered.connect(lambda _=False, k=chave: self._alternar_ferramenta(k))
         menu.addSeparator()
 
@@ -6653,6 +7051,14 @@ class Janela(QMainWindow):
         a = menu.addAction(T("Centralizar na mesa"), self._centralizar)
         a.setEnabled(sel)
         menu.addAction(T("Organizar automaticamente"), self.organizar)
+        menu.addSeparator()
+        a = menu.addAction(icone_mesa("separar"), T("Separar em partes") + "\tCtrl+Shift+S", self.separar_objeto)
+        a.setEnabled(sel)
+        n_grupo = len(self.cena.grupo())
+        a = menu.addAction(icone_mesa("juntar"), T("Juntar peças selecionadas ({n})", n=n_grupo) + "\tCtrl+J",
+                           self.juntar_objetos)
+        a.setEnabled(n_grupo > 1)
+        menu.addAction(T("Selecionar todas") + "\tCtrl+A", self.selecionar_tudo)
         a = menu.addAction(T("Remover objeto") + "\tDel", self.remover_objeto)
         a.setEnabled(sel)
         menu.addSeparator()
@@ -6788,7 +7194,8 @@ class Janela(QMainWindow):
                     try:
                         for membro, alvo in extrair_do_zip(c, membros, destino):
                             try:
-                                modelos.append(Modelo(carregar_modelo(alvo), c, os.path.basename(membro)))
+                                tris, nomes, rot = carregar_modelo_partes(alvo)
+                                modelos.append(Modelo(tris, c, os.path.basename(membro), nomes, rot))
                             except Exception as ex:
                                 erros.append(f"{os.path.basename(c)} › {membro}: {ex}")
                     finally:
@@ -6796,7 +7203,8 @@ class Janela(QMainWindow):
                 else:
                     QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
                     try:
-                        modelos.append(Modelo(carregar_modelo(c), c))
+                        tris, nomes, rot = carregar_modelo_partes(c)
+                        modelos.append(Modelo(tris, c, None, nomes, rot))
                     finally:
                         QApplication.restoreOverrideCursor()
             except Exception as ex:
@@ -6821,6 +7229,8 @@ class Janela(QMainWindow):
             self.cena.organizar(self.visor.mesa[0])
         self.cfg.setValue("ultima_pasta", os.path.dirname(caminhos[0]))
         self.biblioteca.anotar_recentes(caminhos)
+        self.visor.aviso_partes.hide()
+        QTimer.singleShot(80, lambda ms=list(modelos): self._avisar_partes(ms))   # depois de desenhar a mesa
         if trocar_pagina:
             self._ir_para(self.PAG_VISUALIZADOR)
         self.visor.atualizar(enquadrar=True)
@@ -6859,13 +7269,19 @@ class Janela(QMainWindow):
             caixa.setWindowTitle(titulo)
             caixa.setText(T("Objetos na mesa: {n}. O que deseja exportar?", n=len(pecas)))
             b_todos = caixa.addButton(T("Todos em um arquivo"), QMessageBox.ButtonRole.AcceptRole)
-            b_sel = caixa.addButton(T("Somente o selecionado"), QMessageBox.ButtonRole.AcceptRole)
+            b_cada = caixa.addButton(T("Cada peça num arquivo"), QMessageBox.ButtonRole.AcceptRole)
+            grupo = self.cena.grupo()
+            b_sel = caixa.addButton(T("Somente as selecionadas ({n})", n=len(grupo)) if len(grupo) > 1
+                                    else T("Somente o selecionado"), QMessageBox.ButtonRole.AcceptRole)
             caixa.addButton(T("Cancelar"), QMessageBox.ButtonRole.RejectRole)
             caixa.exec()
             if caixa.clickedButton() is b_todos:
                 lista = pecas
-            elif caixa.clickedButton() is b_sel and self.sel is not None:
-                lista = [self.sel]
+            elif caixa.clickedButton() is b_cada:
+                self._exportar_separadas(fmt, pecas)
+                return
+            elif caixa.clickedButton() is b_sel and grupo:
+                lista = grupo
             else:
                 return
         primeira = lista[0]
@@ -6898,6 +7314,39 @@ class Janela(QMainWindow):
             QMessageBox.critical(self, nome_app(), T("Não foi possível exportar:") + f"\n{ex}")
             return
         self.statusBar().showMessage(T("Exportado: {c}", c=caminho), 8000)
+
+    def _exportar_separadas(self, fmt, pecas):
+        """Cada peça da mesa vira um arquivo próprio, na pasta escolhida."""
+        pasta = QFileDialog.getExistingDirectory(self, T("Escolha a pasta para salvar as peças"),
+                                                 os.path.dirname(pecas[0].caminho))
+        if not pasta:
+            return
+        ext = "." + fmt
+        salvos, erros = 0, []
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            for m in pecas:
+                base = re.sub(r'[<>:"/\\|?*]+', "_", os.path.splitext(m.nome)[0]).strip(" .") or "peca"
+                caminho = nome_livre(pasta, base + ext)
+                try:
+                    if fmt == "stl":
+                        salvar_stl(caminho, m.atual, f"{APP_NOME} - {base}")
+                    elif fmt == "3mf":
+                        mesa = self.visor.mesa
+                        desloc = np.array([mesa[0] / 2, mesa[1] / 2, 0.0], dtype=np.float32)
+                        salvar_3mf(caminho, [(m.nome, m.atual + desloc)])
+                    elif fmt == "obj":
+                        salvar_obj(caminho, [(m.nome, m.atual)])
+                    else:
+                        salvar_ply(caminho, m.atual)
+                    salvos += 1
+                except Exception as ex:
+                    erros.append(f"{m.nome}: {ex}")
+        finally:
+            QApplication.restoreOverrideCursor()
+        if erros:
+            QMessageBox.warning(self, nome_app(), T("Não foi possível exportar:") + "\n\n" + "\n".join(erros[:12]))
+        self.statusBar().showMessage(T("{n} arquivos salvos em {p}", n=salvos, p=pasta), 8000)
 
     def salvar_captura(self):
         if not self.cena.pecas:
@@ -6946,7 +7395,8 @@ class Janela(QMainWindow):
         if not self._no_visualizador() or self.sel is None:
             return
         self.cena.registrar()
-        self.cena.remover(self.sel)
+        for m in self.cena.grupo():
+            self.cena.remover(m)
         self._refazer_tela()
 
     def organizar(self):
@@ -6958,9 +7408,126 @@ class Janela(QMainWindow):
 
     def _mudou_selecao(self, linha):
         if 0 <= linha < len(self.cena.pecas):
-            self.cena.selecionada = self.cena.pecas[linha]
+            self.cena.selecionar(self.cena.pecas[linha])
             self.visor.atualizar(manter_medidas=True)
             self._atualizar_campos()
+
+    def _lista_selecao(self):
+        pecas = self.cena.pecas
+        linhas = sorted({self.lista_objetos.row(it) for it in self.lista_objetos.selectedItems()})
+        linhas = [i for i in linhas if 0 <= i < len(pecas)]
+        if not linhas:
+            return
+        atual = self.lista_objetos.currentRow()
+        principal = atual if atual in linhas else linhas[0]
+        self.cena.selecionada = pecas[principal]
+        self.cena.extras = [pecas[i] for i in linhas if i != principal]
+        self.visor.atualizar(manter_medidas=True)
+        self._atualizar_barra_mesa()
+        self.b_juntar.setEnabled(len(linhas) > 1)
+        self._atualizar_campos()
+
+    # ---- separar, juntar e face na mesa ----
+    def selecionar_tudo(self):
+        if not self._no_visualizador() or not self.cena.pecas:
+            return
+        if self.sel is None:
+            self.cena.selecionada = self.cena.pecas[0]
+        self.cena.extras = [m for m in self.cena.pecas if m is not self.sel]
+        self.visor.update()
+        self._atualizar_painel()
+
+    def _avisar_partes(self, modelos):
+        """Mostra 'Este modelo tem N partes · Separar' quando o arquivo aberto tem partes soltas."""
+        self.visor.aviso_partes.hide()
+        self._modelo_aviso = None
+        for m in modelos:
+            if len(m.original) > 1_500_000 or not any(m is q for q in self.cena.pecas):
+                continue
+            try:
+                n = len(m.partes())
+            except Exception:
+                continue
+            if n > 1:
+                self._modelo_aviso = m
+                self.visor.mostrar_aviso_partes(T("“{nome}” tem {n} partes soltas", nome=m.nome, n=n))
+                return
+
+    def _separar_do_aviso(self):
+        m = getattr(self, "_modelo_aviso", None)
+        self.visor.aviso_partes.hide()
+        if m is not None and any(m is q for q in self.cena.pecas):
+            self.separar_objeto(m)
+
+    def separar_objeto(self, m=None):
+        if not self._no_visualizador():
+            return
+        m = m or self.sel
+        if m is None:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            partes = m.partes()
+        finally:
+            QApplication.restoreOverrideCursor()
+        if len(partes) < 2:
+            self.statusBar().showMessage(T("Esta peça é uma parte só: não há o que separar."), 5000)
+            return
+        if len(partes) > LIMITE_PARTES:
+            r = QMessageBox.question(self, nome_app(), T(
+                "Este modelo tem {n} partes soltas. Separar todas pode deixar o programa lento. Separar mesmo assim?",
+                n=len(partes)))
+            if r != QMessageBox.StandardButton.Yes:
+                return
+        base = os.path.splitext(m.nome)[0]
+        novos = []
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            for i, (nome, idx) in enumerate(partes, 1):
+                t = np.ascontiguousarray(m.atual[idx])
+                pts = t.reshape(-1, 3)
+                centro = (pts.min(0) + pts.max(0)) / 2
+                q = Modelo(t, m.caminho, nome or T("{nome} · parte {n}", nome=base, n=i))
+                q.definir(pos=np.array(centro[:2], dtype=np.float64))
+                q.oculto = m.oculto
+                novos.append(q)
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.cena.registrar()
+        i = next(k for k, q in enumerate(self.cena.pecas) if q is m)
+        self.cena.pecas[i:i + 1] = novos
+        self.cena.selecionada, self.cena.extras = novos[0], []
+        if getattr(self, "_modelo_aviso", None) is m:
+            self.visor.aviso_partes.hide()
+        self._refazer_tela()
+        self.statusBar().showMessage(T("Separado em {n} peças. Clique numa delas para mover sozinha.", n=len(novos)), 6000)
+
+    def juntar_objetos(self):
+        if not self._no_visualizador():
+            return
+        grupo = self.cena.grupo()
+        if len(grupo) < 2:
+            self.statusBar().showMessage(T("Selecione duas ou mais peças com Ctrl + clique para juntar."), 5000)
+            return
+        tris = np.ascontiguousarray(np.concatenate([q.atual for q in grupo]))
+        pts = tris.reshape(-1, 3)
+        centro = (pts.min(0) + pts.max(0)) / 2
+        novo = Modelo(tris, grupo[0].caminho, T("Peças juntas ({n})", n=len(grupo)))
+        novo.definir(pos=np.array(centro[:2], dtype=np.float64))
+        self.cena.registrar()
+        primeira = min(k for k, q in enumerate(self.cena.pecas) if any(q is g for g in grupo))
+        resto = [q for q in self.cena.pecas if not any(q is g for g in grupo)]
+        resto.insert(min(primeira, len(resto)), novo)
+        self.cena.pecas = resto
+        self.cena.selecionada, self.cena.extras = novo, []
+        self._refazer_tela()
+
+    def _deitar_face(self, peca, normal):
+        self.cena.registrar()
+        self.cena.selecionar(peca)
+        peca.definir(R=rotacao_entre(normal, [0.0, 0.0, -1.0]) @ peca.R)
+        self.visor.definir_ferramenta(None)
+        self._refazer_tela()
 
     def _mudou_posicao(self, i, valor):
         m = self.sel
@@ -7090,7 +7657,8 @@ class Janela(QMainWindow):
             lay.addWidget(f)
 
         for chave, texto, tecla in (("mover", "Mover", "M"), ("girar", "Rotacionar", "R"),
-                                    ("escala", "Escalar", "S"), ("medir", "Medir distância", "D")):
+                                    ("escala", "Escalar", "S"), ("medir", "Medir distância", "D"),
+                                    ("face", "Face na mesa", "L")):
             botao(chave, chave, f"{T(texto)}  ({tecla})", lambda k=chave: self._alternar_ferramenta(k), True)
         separador()
         b = botao("90", "90", T("Rotação 90°"))
@@ -7101,6 +7669,9 @@ class Janela(QMainWindow):
         b.setMenu(menu)
         b.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         botao("centro", "centro", T("Centralizar na mesa"), self._centralizar)
+        separador()
+        botao("separar", "separar", f"{T('Separar em partes')}  (Ctrl+Shift+S)", self.separar_objeto)
+        botao("juntar", "juntar", f"{T('Juntar peças selecionadas')}  (Ctrl+J)", self.juntar_objetos)
         separador()
         botao("organizar", "organizar", T("Organizar automaticamente"), self.organizar)
         botao("desfazer", "desfazer", f"{T('Desfazer')}  (Ctrl+Z)", self.desfazer)
@@ -7117,9 +7688,11 @@ class Janela(QMainWindow):
         b = self._botoes_mesa
         tem, sel = bool(self.cena.pecas), self.sel is not None
         self.barra_mesa.setVisible(tem)
-        for k in ("mover", "girar", "escala", "medir"):
-            b[k].setEnabled(sel if k != "medir" else tem)
+        for k in ("mover", "girar", "escala", "medir", "face"):
+            b[k].setEnabled(sel if k not in ("medir", "face") else tem)
             b[k].setChecked(self.visor.ferramenta == k)
+        b["separar"].setEnabled(sel)
+        b["juntar"].setEnabled(len(self.cena.grupo()) > 1)
         b["90"].setEnabled(sel)
         b["centro"].setEnabled(sel)
         b["organizar"].setEnabled(tem)
@@ -7140,9 +7713,15 @@ class Janela(QMainWindow):
             d = m.dim
             it.setToolTip(f"{m.caminho}\n{num(d[0])} × {num(d[1])} × {num(d[2])} mm")
             self.lista_objetos.addItem(it)
+        grupo = self.cena.grupo()
+        for i, m in enumerate(self.cena.pecas):
             if m is self.sel:
                 self.lista_objetos.setCurrentRow(i)
+        for i, m in enumerate(self.cena.pecas):
+            if any(m is q for q in grupo):
+                self.lista_objetos.item(i).setSelected(True)
         self.lista_objetos.blockSignals(False)
+        self.b_juntar.setEnabled(len(grupo) > 1)
         self._atualizar_ocupacao()
         self._atualizar_campos()
 
@@ -7216,6 +7795,9 @@ def aplicar_tema(app):
         QFrame#topo {{ background: #17191c; border-bottom: 1px solid #33363b; }}
         QFrame#topo QPushButton {{ background: transparent; border: 1px solid #3c4046; border-radius: 8px; padding: 6px 14px; }}
         QFrame#topo QPushButton:checked {{ background: {COR_DESTAQUE}; color: white; border-color: {COR_DESTAQUE}; font-weight: bold; }}
+        QWidget#troca_tela QPushButton {{ background: transparent; border: 1px solid #3c4046; border-radius: 8px; padding: 4px 14px; }}
+        QWidget#troca_tela QPushButton:hover {{ border-color: {COR_DESTAQUE}; }}
+        QWidget#troca_tela QPushButton:checked {{ background: {COR_DESTAQUE}; color: white; border-color: {COR_DESTAQUE}; font-weight: bold; }}
         QLabel#titulo {{ color: {COR_DESTAQUE}; font-weight: bold; font-size: 14px; }}
         QWidget#lateral {{ background: #141618; border-left: 1px solid #24272b; }}
         QFrame#cartao {{ background: #26292d; border: 1px solid #33363b; border-radius: 10px; }}
