@@ -1144,4 +1144,5 @@ TEXTOS = {
     "Claro": {"en": "Light", "es": "Claro", "fr": "Clair", "de": "Hell", "it": "Chiaro", "ja": "ライト"},
     "Mostrar triângulos e FPS": {"en": "Show triangles and FPS", "es": "Mostrar triángulos y FPS", "fr": "Afficher les triangles et les FPS", "de": "Dreiecke und FPS anzeigen", "it": "Mostra triangoli e FPS", "ja": "三角形数と FPS を表示"},
     "Prévia girando na Biblioteca": {"en": "Rotating preview in the Library", "es": "Vista previa giratoria en la Biblioteca", "fr": "Aperçu rotatif dans la Bibliothèque", "de": "Rotierende Vorschau in der Bibliothek", "it": "Anteprima rotante nella Libreria", "ja": "ライブラリで回転プレビュー"},
+    "Clique de novo para esconder o painel": {"en": "Click again to hide the panel", "es": "Haz clic de nuevo para ocultar el panel", "fr": "Cliquez à nouveau pour masquer le panneau", "de": "Erneut klicken, um den Bereich auszublenden", "it": "Clicca di nuovo per nascondere il pannello", "ja": "もう一度クリックするとパネルを隠します"},
 }

@@ -7432,13 +7432,25 @@ class Janela(QMainWindow):
         self.bib_lateral = BibliotecaLateral(self.pastas, self.miniaturas)
         self.bib_lateral.abrir_pedido.connect(lambda c: self.abrir(c, substituir=True, trocar_pagina=False))
         self.bib_lateral.adicionar_pedido.connect(lambda c: self.abrir(c, substituir=False, trocar_pagina=False))
-        lateral = self._montar_lateral()
+        self._lateral_aberta = True
+        painel, trilho = self._montar_lateral()
         pag_vis = QWidget()
         lay = QHBoxLayout(pag_vis)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
-        lay.addWidget(self.visor, 1)
-        lay.addWidget(lateral)
+        self.div_lateral = QSplitter(Qt.Orientation.Horizontal)     # arrastar a divisa muda a largura do painel
+        self.div_lateral.setObjectName("div_lateral")
+        self.div_lateral.setChildrenCollapsible(False)
+        self.div_lateral.setHandleWidth(5)
+        self.div_lateral.addWidget(self.visor)
+        self.div_lateral.addWidget(painel)
+        self.div_lateral.setStretchFactor(0, 1)
+        self.div_lateral.setStretchFactor(1, 0)
+        largura = max(300, min(760, self.cfg.value("lateral_largura", 330, type=int)))
+        self.div_lateral.setSizes([3000 - largura, largura])
+        self.div_lateral.splitterMoved.connect(self._lateral_redimensionada)
+        lay.addWidget(self.div_lateral, 1)
+        lay.addWidget(trilho)
 
         # página Biblioteca
         self.biblioteca = Biblioteca(self.pastas, self.miniaturas)
@@ -7730,13 +7742,10 @@ class Janela(QMainWindow):
 
     # ---- painel da direita: trilho de ícones e as cinco abas ----
     def _montar_lateral(self):
-        caixa = QFrame()
-        caixa.setObjectName("lateral")
-        h = QHBoxLayout(caixa)
-        h.setContentsMargins(0, 0, 0, 0)
-        h.setSpacing(0)
-        painel = QWidget()
-        painel.setFixedWidth(330)
+        painel = QFrame()
+        painel.setObjectName("lateral")
+        painel.setMinimumWidth(300)
+        painel.setMaximumWidth(760)
         v = QVBoxLayout(painel)
         v.setContentsMargins(14, 14, 12, 10)
         v.setSpacing(2)
@@ -7774,21 +7783,43 @@ class Janela(QMainWindow):
             b.setIcon(icone_mesa(icone))
             b.setIconSize(QSize(22, 22))
             b.setFixedSize(44, 44)
-            b.setToolTip(nome)
+            b.setToolTip(f"{nome}\n{T('Clique de novo para esconder o painel')}")
             self.grupo_trilho.addButton(b, i)
             if chave == "config":
                 vt.addStretch(1)
             vt.addWidget(b)
-        self.grupo_trilho.idClicked.connect(self._ir_aba_lateral)
+        self.grupo_trilho.idClicked.connect(self._clique_trilho)
         v.addWidget(self.pilha_lateral, 1)
-        h.addWidget(painel)
-        h.addWidget(trilho)
+        self.painel_lateral = painel
         inicial = self.cfg.value("aba_lateral", "objeto")
+        aberta = self.cfg.value("lateral_aberta", True, type=bool)     # ler antes: abrir a aba grava "aberta"
         self._ir_aba_lateral(self._abas_lateral.index(inicial) if inicial in self._abas_lateral else 0)
-        return caixa
+        if not aberta:
+            self._mostrar_lateral(False)
+        return painel, trilho
+
+    def _clique_trilho(self, i):
+        """Clicar no ícone que já está aberto esconde o painel; em qualquer outro, abre."""
+        if self._lateral_aberta and i == self.pilha_lateral.currentIndex():
+            self._mostrar_lateral(False)
+        else:
+            self._ir_aba_lateral(i)
+
+    def _mostrar_lateral(self, sim):
+        self._lateral_aberta = sim
+        self.painel_lateral.setVisible(sim)
+        self.cfg.setValue("lateral_aberta", sim)
+        self.grupo_trilho.setExclusive(sim)      # escondido: nenhum ícone fica aceso
+        b = self.grupo_trilho.button(self.pilha_lateral.currentIndex())
+        if b is not None:
+            b.setChecked(sim)
+
+    def _lateral_redimensionada(self, *_):
+        self.cfg.setValue("lateral_largura", self.painel_lateral.width())
 
     def _ir_aba_lateral(self, i):
         self.pilha_lateral.setCurrentIndex(i)
+        self._mostrar_lateral(True)
         self.grupo_trilho.button(i).setChecked(True)
         chave = self._abas_lateral[i]
         self.cfg.setValue("aba_lateral", chave)
@@ -9582,7 +9613,8 @@ def aplicar_tema(app):
         QToolButton#fechar_aviso:hover {{ color: white; }}
         QLineEdit#editor_nome {{ background: #15171a; border: 1px solid {COR_DESTAQUE}; padding: 2px 4px; }}
         QSplitter::handle {{ background: transparent; }}
-        QSplitter::handle:hover {{ background: rgba(0,174,155,90); border-radius: 3px; }}
+        QSplitter#div_lateral::handle {{ background: #141618; }}
+        QSplitter::handle:hover, QSplitter#div_lateral::handle:hover {{ background: rgba(0,174,155,90); border-radius: 3px; }}
         QTreeWidget {{ background: #15171a; border: 1px solid #33363b; border-radius: 8px; padding: 4px; }}
         QTreeWidget::item {{ padding: 4px; }}
         QTreeWidget::item:selected {{ background: rgba(0,174,155,110); color: white; }}
