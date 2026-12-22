@@ -1760,7 +1760,9 @@ class Visor(QOpenGLWidget):
         super().resizeEvent(e)
         self.dica.setGeometry(self.rect())
         self.barra_vistas.adjustSize()
-        self.barra_vistas.move(self.width() - self.barra_vistas.width() - 12, 12)
+        x = self.width() - self.barra_vistas.width() - 12
+        aperta = x < getattr(self, "fim_ferramentas", 0) + 12     # não cabem lado a lado: a das vistas desce
+        self.barra_vistas.move(x, getattr(self, "y_pilula", 12) if aperta else 12)
         self._posicionar_medida()
         self._posicionar_aviso()
         self._atualizar_medidor()
@@ -8083,15 +8085,6 @@ class Janela(QMainWindow):
         v.setContentsMargins(0, 0, 4, 4)
         v.setSpacing(10)
 
-        caixa, c = self._cartao(T("Tema do programa"), "tema")
-        self.cmb_tema = QComboBox()
-        for chave, texto in (("sistema", T("Seguir o Windows")), ("escuro", T("Escuro")), ("claro", T("Claro"))):
-            self.cmb_tema.addItem(texto, chave)
-        self.cmb_tema.setCurrentIndex(max(0, self.cmb_tema.findData(str(self.cfg.value("tema", "sistema")))))
-        self.cmb_tema.currentIndexChanged.connect(self._mudou_tema)
-        c.addWidget(self.cmb_tema)
-        v.addWidget(caixa)
-
         caixa, c = self._cartao(T("Cor dos modelos"), "cor")
         linha = QHBoxLayout()
         linha.setSpacing(8)
@@ -8125,10 +8118,6 @@ class Janela(QMainWindow):
         self.cb_medidor.setChecked(self.cfg.value("medidor", False, type=bool))
         self.cb_medidor.toggled.connect(lambda sim: (self.cfg.setValue("medidor", sim), self.visor.mostrar_medidor(sim)))
         c.addWidget(self.cb_medidor)
-        cb = QCheckBox(T("Prévia girando na Biblioteca"))
-        cb.setChecked(self.cfg.value("previa_girando", True, type=bool))
-        cb.toggled.connect(self._mudou_previa)
-        c.addWidget(cb)
         v.addWidget(caixa)
 
         caixa, c = self._cartao(T("Mesa da impressora"), "mesa")
@@ -8163,13 +8152,25 @@ class Janela(QMainWindow):
         v.setContentsMargins(0, 0, 4, 4)
         v.setSpacing(10)
 
-        caixa, c = self._cartao(T("Idioma"), "idioma")
+        caixa, c = self._cartao(T("Programa"), "programa")
+        c.addWidget(QLabel(T("Idioma")))
         self.cmb_idioma = QComboBox()
         for codigo, nome in idiomas.IDIOMAS.items():
             self.cmb_idioma.addItem(nome, codigo)
         self.cmb_idioma.setCurrentIndex(max(0, self.cmb_idioma.findData(idiomas.atual())))
         self.cmb_idioma.currentIndexChanged.connect(self._mudou_idioma)
         c.addWidget(self.cmb_idioma)
+        c.addWidget(QLabel(T("Tema do programa")))
+        self.cmb_tema = QComboBox()
+        for chave, texto in (("sistema", T("Seguir o Windows")), ("escuro", T("Escuro")), ("claro", T("Claro"))):
+            self.cmb_tema.addItem(texto, chave)
+        self.cmb_tema.setCurrentIndex(max(0, self.cmb_tema.findData(str(self.cfg.value("tema", "sistema")))))
+        self.cmb_tema.currentIndexChanged.connect(self._mudou_tema)
+        c.addWidget(self.cmb_tema)
+        cb = QCheckBox(T("Prévia girando na Biblioteca"))
+        cb.setChecked(self.cfg.value("previa_girando", True, type=bool))
+        cb.toggled.connect(self._mudou_previa)
+        c.addWidget(cb)
         v.addWidget(caixa)
 
         caixa, c = self._cartao(T("Fatiador (impressão 3D)"), "fatiador")
@@ -9250,6 +9251,7 @@ class Janela(QMainWindow):
         barra.move(12, 12)
         self.barra_mesa = barra
         self.visor.y_pilula = 12 + barra.sizeHint().height() + 8
+        self.visor.fim_ferramentas = 12 + barra.sizeHint().width()
         self._atualizar_barra_mesa()
 
     def _atualizar_barra_mesa(self):
