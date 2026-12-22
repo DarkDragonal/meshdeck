@@ -32,6 +32,10 @@ A free alternative to the discontinued Windows 3D Viewer.
 - **Library** that works like a file explorer: browse into folders (← button, Backspace or the mouse back button), folders show a collage of the models inside, switch between **Thumbnails** and **List**, resize thumbnails with a slider or Ctrl + mouse wheel, search by name and see details (dimensions, triangles, size and date).
 - **Manage your files without leaving the app:** copy, cut, paste, rename (F2), duplicate, new folder, extract .zip and delete (goes to the Recycle Bin). Everything can be undone with **Ctrl+Z**, and duplicate names ask whether to replace, skip or keep both.
 - **Up to 4 panes side by side**, each with its own tabs: drag files from one to another to move them (Ctrl copies) or drop files straight from Windows Explorer.
+- **Save the plate** (Ctrl+S): keeps every part in place in a `.meshdeck` file, to continue later.
+- **Smooth with heavy models:** files open in the background, with a progress bar and Cancel; thumbnails too.
+- **Looks:** plate shadow, smooth surfaces, outline on the selected part, animated camera, auto-rotate and light or dark theme (follows Windows).
+- **Rotating preview** of the selected model in the Library, and drag files and folders between folders, tree, Favorites and tabs.
 - **Split and merge parts:** a file with several loose parts becomes separate parts (named as in the 3MF) that you can move on their own; **Ctrl + click** selects several to move, rotate or merge; **Lay face on plate** (L) puts the clicked face down on the plate.
 - **Export to STL, 3MF, OBJ or PLY** (all in one file or each part in its own file) and **take a screenshot of the plate (PNG)** from the right-click menu.
 - **Side panel with 5 tabs:** Object, Parts on the plate (hide, duplicate, plate usage), Quick library (drag onto the plate), Appearance (colors, plate name and size) and Settings.

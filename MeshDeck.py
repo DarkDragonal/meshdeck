@@ -13,6 +13,7 @@ import re
 import struct
 import ctypes
 import zipfile
+import json
 import traceback
 import xml.etree.ElementTree as ET
 
@@ -40,6 +41,9 @@ def carregar_modelo_partes(caminho):
     (triângulos, nomes, rótulo de cada triângulo) — nomes e rótulos são None quando o arquivo não tem."""
     ext = os.path.splitext(caminho)[1].lower()
     grupos = []
+    if ext == EXT_MESA:
+        pecas = ler_mesa(caminho)
+        return np.ascontiguousarray(np.concatenate([m.atual for m in pecas])), None, None
     if ext == ".3mf":
         tris = _ler_3mf(caminho, grupos)
     elif ext == ".obj":
@@ -141,6 +145,70 @@ def _matriz_3mf(texto):
     return m
 
 
+_RE_MALHA = re.compile(rb"<((?:[A-Za-z_][\w.\-]*:)?mesh)(?:\s[^>]*)?>(.*?)</\1\s*>", re.S)
+_RE_VERTICE = re.compile(rb"<(?:[\w.\-]+:)?vertex\s+x=[\"']([^\"']+)[\"']\s+y=[\"']([^\"']+)[\"']\s+z=[\"']([^\"']+)[\"']")
+_RE_TRIANGULO = re.compile(rb"<(?:[\w.\-]+:)?triangle\s+v1=[\"'](\d+)[\"']\s+v2=[\"'](\d+)[\"']\s+v3=[\"'](\d+)[\"']")
+_RE_TAG_V = re.compile(rb"<(?:[\w.\-]+:)?vertex\s")
+_RE_TAG_T = re.compile(rb"<(?:[\w.\-]+:)?triangle\s")
+
+
+def _numeros(pares, tipo):
+    """Lista de grupos de bytes ((x, y, z), ...) -> array (N, 3), sem laço em Python."""
+    return np.fromstring(b" ".join(b" ".join(p) for p in pares), dtype=tipo, sep=" ").reshape(-1, 3)
+
+
+_SO_DECIMAIS = bytes(c if chr(c) in "0123456789.+-eE" else 32 for c in range(256))
+_SO_DIGITOS = bytes(c if 48 <= c <= 57 else 32 for c in range(256))
+
+
+def _malha_direta(bloco):
+    """O caso mais comum (sem pinturas nem materiais): troca o que não é número por espaço e lê de uma vez."""
+    fim = bloco.find(b"</vertices>")
+    if fim < 0 or any(x in bloco for x in (b"pid", b"p1=", b"paint", b"slic3r", b"face_property")):
+        return None
+    pv, pt = bloco[:fim], bloco[fim:]
+    nv, nt = pv.count(b"<vertex "), pt.count(b"<triangle ")
+    ini_v, ini_t = pv.find(b"<vertex "), pt.find(b"<triangle ")
+    if ini_v < 0 or ini_t < 0 or not (_RE_VERTICE.match(pv, ini_v) and _RE_TRIANGULO.match(pt, ini_t)):
+        return None
+    v = np.fromstring(pv[ini_v:].replace(b"vertex", b"").translate(_SO_DECIMAIS), dtype=np.float64, sep=" ")
+    pt = pt[ini_t:pt.rfind(b"<triangle ") + 200]
+    for x in (b"v1=", b"v2=", b"v3="):
+        pt = pt.replace(x, b"")
+    t = np.fromstring(pt.translate(_SO_DIGITOS), dtype=np.int64, sep=" ")
+    if len(v) != 3 * nv or len(t) != 3 * nt:
+        return None
+    return v.reshape(-1, 3), t.reshape(-1, 3)
+
+
+def _malha_rapida(bloco):
+    """Pontos e faces de um <mesh> do 3MF; None se estiver escrito de um jeito diferente do comum."""
+    try:
+        direta = _malha_direta(bloco)
+        if direta is not None:
+            return direta
+        vs, ts = _RE_VERTICE.findall(bloco), _RE_TRIANGULO.findall(bloco)
+        if len(vs) != len(_RE_TAG_V.findall(bloco)) or len(ts) != len(_RE_TAG_T.findall(bloco)):
+            return None
+        v, t = _numeros(vs, np.float64), _numeros(ts, np.int64)
+        return (v, t) if len(v) == len(vs) and len(t) == len(ts) else None
+    except ValueError:
+        return None
+
+
+def _separar_malhas(xml):
+    """Tira as malhas do XML (a parte pesada) para ler à parte: (xml leve, malhas)."""
+    malhas = []
+
+    def tirar(m):
+        malha = _malha_rapida(m.group(2))
+        if malha is None:
+            return m.group(0)
+        malhas.append(malha)
+        return b'<' + m.group(1) + b' meshdeck="%d"/>' % (len(malhas) - 1)
+    return _RE_MALHA.sub(tirar, xml), malhas
+
+
 def _ler_3mf(caminho, grupos=None):
     try:
         z = zipfile.ZipFile(caminho)
@@ -156,7 +224,8 @@ def _ler_3mf(caminho, grupos=None):
                 return cache[chave]
             if chave not in nomes:
                 raise ValueError(T("O 3MF aponta para uma parte que não existe: {p}", p=path))
-            raiz = ET.fromstring(z.read(nomes[chave]))
+            leve, malhas = _separar_malhas(z.read(nomes[chave]))
+            raiz = ET.fromstring(leve)
             objetos = {}
             for o in raiz.iter():
                 if _nome_local(o.tag) != "object":
@@ -164,7 +233,9 @@ def _ler_3mf(caminho, grupos=None):
                 malha, comps = None, []
                 for filho in o:
                     tipo = _nome_local(filho.tag)
-                    if tipo == "mesh":
+                    if tipo == "mesh" and filho.get("meshdeck") is not None:
+                        malha = malhas[int(filho.get("meshdeck"))]
+                    elif tipo == "mesh":
                         vs, ts = [], []
                         for g in filho:
                             if _nome_local(g.tag) == "vertices":
@@ -346,6 +417,48 @@ def calcular_normais(tris):
     return (n / np.maximum(tam, 1e-12)).astype(np.float32)
 
 
+SUAVIZAR_ATE = 400_000   # acima disso os triângulos já são pequenos: não precisa suavizar
+
+
+def normais_suaves(tris, normais, angulo=32.0):
+    """
+    Normal de cada canto (N*3, 3): superfícies curvas ficam lisas e as quinas continuam marcadas.
+    Só junta triângulos vizinhos com menos de `angulo` graus entre eles.
+    """
+    n = len(tris)
+    planas = np.repeat(normais, 3, axis=0)
+    if n == 0 or n > SUAVIZAR_ATE:
+        return planas
+    v = tris.reshape(-1, 3)
+    passo = max(float((v.max(0) - v.min(0)).max()) * 2e-6, 1e-7)      # pontos quase iguais são o mesmo ponto
+    b = np.round((v - v.min(0)) / passo).astype(np.uint64)
+    with np.errstate(over="ignore"):   # mistura X, Y e Z num número só: ordena bem mais rápido
+        chave = (b[:, 0] * np.uint64(0x9E3779B97F4A7C15)) ^ (b[:, 1] * np.uint64(0xC2B2AE3D27D4EB4F))
+        chave = (chave ^ (chave >> np.uint64(29))) * np.uint64(0x165667B19E3779F9) + b[:, 2] * np.uint64(0xD6E8FEB86659FD93)
+    ordem = np.argsort(chave, kind="stable")
+    ch = chave[ordem]
+    grupo = np.cumsum(np.r_[False, ch[1:] != ch[:-1]])
+    inv = np.empty(len(ordem), dtype=np.int64)
+    inv[ordem] = grupo
+    qtd = np.bincount(grupo)
+    if float((qtd.astype(np.float64) ** 2).sum()) > 12_000_000:
+        return planas
+    inicio = np.r_[0, np.cumsum(qtd)[:-1]]
+    e1, e2 = tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0]
+    peso = np.linalg.norm(np.cross(e1, e2), axis=1).astype(np.float32)
+    # todos os pares de cantos que dividem o mesmo ponto
+    q = qtd[inv[ordem]]
+    a = np.repeat(ordem, q)
+    desl = np.arange(len(a)) - np.repeat(np.r_[0, np.cumsum(q)[:-1]], q)
+    b = ordem[np.repeat(inicio[inv[ordem]], q) + desl]
+    fa, fb = a // 3, b // 3
+    junto = (normais[fa] * normais[fb]).sum(1) > math.cos(math.radians(angulo))
+    a, fb = a[junto], fb[junto]
+    soma = np.stack([np.bincount(a, weights=normais[fb, k] * peso[fb], minlength=3 * n) for k in range(3)], axis=1)
+    tam = np.linalg.norm(soma, axis=1, keepdims=True)
+    return np.where(tam > 1e-12, soma / np.maximum(tam, 1e-12), planas).astype(np.float32)
+
+
 def salvar_stl(caminho, tris, nome="MeshDeck"):
     """Salva os triângulos como STL binário."""
     arr = np.zeros(len(tris), dtype=STL_DTYPE)
@@ -385,6 +498,7 @@ class Modelo:
         self.oculto = False   # escondida na lista "Peças na mesa"
         self.nomes_partes = nomes_partes   # partes com nome que vieram do arquivo (3MF)
         self.rotulos = rotulos
+        self.suaves = None                 # normais suaves, quando ficarem prontas
         self._partes = None                # cache de dividir_em_partes (não muda ao mover/girar)
         self.restaurar()
 
@@ -393,9 +507,12 @@ class Modelo:
             self._partes = dividir_em_partes(self.original, self.nomes_partes, self.rotulos)
         return self._partes
 
+    BLOCO = 256          # triângulos por bloco na busca do clique
+
     def restaurar(self):
-        pts = self.original.reshape(-1, 3)
-        self.base = (self.original - (pts.min(0) + pts.max(0)) / 2).astype(np.float32)
+        if getattr(self, "base", None) is None:
+            pts = self.original.reshape(-1, 3)
+            self.base = (self.original - (pts.min(0) + pts.max(0)) / 2).astype(np.float32)
         self.R = np.identity(3)
         self.S = np.ones(3)
         self.pos = np.zeros(2)
@@ -406,11 +523,96 @@ class Modelo:
         pts = t.reshape(-1, 3)
         mn, mx = pts.min(0).astype(np.float64), pts.max(0).astype(np.float64)
         self.desloc = np.array([(mn[0] + mx[0]) / 2 - self.pos[0], (mn[1] + mx[1]) / 2 - self.pos[1], mn[2]])
-        self.atual = np.ascontiguousarray(t - self.desloc.astype(np.float32), dtype=np.float32)
-        self.normais = calcular_normais(self.atual)
+        t -= self.desloc.astype(np.float32)
+        self.atual = np.ascontiguousarray(t, dtype=np.float32)
+        self._normais = self._blocos = None      # só calcula quando alguém precisar
         self.mn, self.mx = mn - self.desloc, mx - self.desloc
         self.dim = mx - mn
         self.versao += 1
+
+    def _so_mover(self, pos):
+        """Mudou só o lugar na mesa: não precisa refazer a malha."""
+        d = np.array([pos[0] - self.pos[0], pos[1] - self.pos[1], 0.0])
+        self.pos = np.asarray(pos, dtype=np.float64).copy()
+        self.desloc = self.desloc - d
+        self.atual = self.atual + d.astype(np.float32)
+        if self._blocos is not None:
+            self._blocos = (self._blocos[0] + d.astype(np.float32), self._blocos[1] + d.astype(np.float32))
+        self.mn, self.mx = self.mn + d, self.mx + d
+        self.versao += 1
+
+    @property
+    def normais(self):
+        if self._normais is None:
+            self._normais = calcular_normais(self.atual)
+        return self._normais
+
+    def matriz(self):
+        """Matriz 4x4 que leva a peça original (centralizada) para o lugar dela na mesa."""
+        G = np.identity(4)
+        G[:3, :3] = self.R @ np.diag(self.S)
+        G[:3, 3] = -self.desloc
+        return G
+
+    def para_gpu(self):
+        """(vértices, normais) da peça original: vão uma vez só para a placa de vídeo."""
+        pronto, self._gpu_pronto = getattr(self, "_gpu_pronto", None), None
+        if pronto is not None:
+            return pronto
+        if self.suaves is not None:
+            return self.base.reshape(-1, 3), self.suaves
+        return self.base.reshape(-1, 3), np.repeat(calcular_normais(self.base), 3, axis=0)
+
+    def suavizar(self):
+        """Normais suaves (demora um pouco nas peças grandes, por isso roda em segundo plano)."""
+        if self.suaves is None and len(self.base) <= SUAVIZAR_ATE:
+            self.suaves = normais_suaves(self.base, calcular_normais(self.base))
+            return True
+        return False
+
+    def preparar(self):
+        """Contas pesadas feitas antes, fora da janela (ao abrir o arquivo)."""
+        self._gpu_pronto = self.para_gpu()
+        self.contorno()
+        self._caixas_blocos()
+
+    def contorno(self):
+        """Pontos mais de fora da peça: bastam para achar a caixa dela enquanto gira."""
+        if getattr(self, "_contorno", None) is None:
+            pts = self.base.reshape(-1, 3)
+            if len(pts) <= 20000:
+                self._contorno = pts
+            else:
+                k = np.arange(150) + 0.5
+                fi, te = np.arccos(1 - k / 150), math.pi * (1 + 5 ** 0.5) * k
+                d = np.stack([np.cos(te) * np.sin(fi), np.sin(te) * np.sin(fi), np.cos(fi)]).astype(np.float32)
+                pts = np.concatenate([pts[::max(1, len(pts) // 100_000)], pts[pts.argmin(0)], pts[pts.argmax(0)]])
+                q = d.T @ pts.T
+                self._contorno = pts[np.unique(np.r_[q.argmin(1), q.argmax(1)])]
+        return self._contorno
+
+    def _caixas_blocos(self):
+        if self._blocos is None:
+            ini = np.arange(0, len(self.atual), self.BLOCO)
+            self._blocos = (np.minimum.reduceat(self.atual.min(1), ini), np.maximum.reduceat(self.atual.max(1), ini))
+        return self._blocos
+
+    def tocar(self, o, d):
+        """(distância, triângulo) do primeiro ponto atingido pelo raio, ou None. Testa só os blocos no caminho."""
+        with np.errstate(divide="ignore", invalid="ignore"):
+            inv = 1.0 / np.where(np.abs(d) < 1e-12, 1e-12, d)
+            t1, t2 = (self.mn - 0.01 - o) * inv, (self.mx + 0.01 - o) * inv
+            if np.minimum(t1, t2).max() > np.maximum(t1, t2).min():
+                return None
+            bmn, bmx = self._caixas_blocos()
+            t1, t2 = (bmn - 0.01 - o) * inv, (bmx + 0.01 - o) * inv
+            blocos = np.flatnonzero(np.minimum(t1, t2).max(1) <= np.maximum(t1, t2).min(1))
+        if len(blocos) == 0:
+            return None
+        idx = (blocos[:, None] * self.BLOCO + np.arange(self.BLOCO)).ravel()
+        idx = idx[idx < len(self.atual)]
+        r = raio_toca_triangulos(o, d, self.atual[idx], com_indice=True)
+        return None if r is None else (r[0], int(idx[r[1]]))
 
     def definir(self, R=None, S=None, pos=None):
         if R is not None:
@@ -418,6 +620,9 @@ class Modelo:
             self.R = u @ vt
         if S is not None:
             self.S = np.maximum(np.asarray(S, dtype=np.float64), 1e-4)
+        if pos is not None and R is None and S is None:
+            self._so_mover(pos)
+            return
         if pos is not None:
             self.pos = np.asarray(pos, dtype=np.float64).copy()
         self.recalcular()
@@ -444,17 +649,16 @@ class Modelo:
         Devolve a matriz 4x4 para desenhar e a caixa (mn, mx) resultante.
         """
         S2 = np.maximum(np.asarray(S2, dtype=np.float64), 1e-4)
-        M = self.R @ np.diag(S2 / self.S) @ np.asarray(R2).T
-        q0 = self.desloc @ M
-        if np.allclose(M, np.identity(3)):
+        R2 = np.asarray(R2, dtype=np.float64)
+        if np.allclose(R2, self.R) and np.allclose(S2, self.S):
             mn, mx = self.mn + self.desloc, self.mx + self.desloc
         else:
-            q = self.atual.reshape(-1, 3) @ M.astype(np.float32)
-            mn, mx = q.min(0) + q0, q.max(0) + q0
+            q = (self.contorno() * S2.astype(np.float32)) @ R2.T.astype(np.float32)
+            mn, mx = q.min(0).astype(np.float64), q.max(0).astype(np.float64)
         d2 = np.array([(mn[0] + mx[0]) / 2 - pos2[0], (mn[1] + mx[1]) / 2 - pos2[1], mn[2]])
         G = np.identity(4)
-        G[:3, :3] = M.T
-        G[:3, 3] = q0 - d2
+        G[:3, :3] = R2 @ np.diag(S2)
+        G[:3, 3] = -d2
         return {"G": G, "mn": mn - d2, "mx": mx - d2, "dim": mx - mn}
 
 
@@ -683,6 +887,63 @@ class Cena:
             m.definir(pos=p - centro)
 
 
+# ---- salvar e abrir a mesa inteira ----
+EXT_MESA = ".meshdeck"
+
+
+def salvar_mesa(caminho, pecas):
+    """
+    Guarda a mesa num arquivo só (um .zip com outro nome): as peças vão junto, então ele abre mesmo que os
+    arquivos originais mudem de lugar. Peças duplicadas são guardadas uma vez.
+    """
+    malhas, lista = {}, []
+    temp = caminho + ".tmp"
+    with zipfile.ZipFile(temp, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+        def guardar(nome, arr):
+            with z.open(nome, "w", force_zip64=True) as f:
+                np.lib.format.write_array(f, np.ascontiguousarray(arr), allow_pickle=False)
+        for m in pecas:
+            chave = id(m.original)
+            if chave not in malhas:
+                malhas[chave] = f"malha_{len(malhas)}"
+                guardar(malhas[chave] + ".npy", m.original)
+                if m.rotulos is not None:
+                    guardar(malhas[chave] + "_partes.npy", m.rotulos)
+            lista.append({"malha": malhas[chave], "nome": m.nome, "caminho": m.caminho, "R": m.R.tolist(),
+                          "S": m.S.tolist(), "pos": m.pos.tolist(), "oculto": bool(m.oculto),
+                          "partes": m.nomes_partes if m.rotulos is not None else None})
+        z.writestr("mesa.json", json.dumps({"versao": 1, "pecas": lista}, ensure_ascii=False))
+    os.replace(temp, caminho)      # só troca o arquivo antigo depois que o novo ficou inteiro
+
+
+def ler_mesa(caminho):
+    """Peças de uma mesa salva, cada uma no seu lugar."""
+    try:
+        with zipfile.ZipFile(caminho) as z:
+            dados = json.loads(z.read("mesa.json").decode("utf-8"))
+            malhas = {}
+
+            def malha(nome):
+                if nome not in malhas:
+                    with z.open(nome) as f:
+                        malhas[nome] = np.lib.format.read_array(f, allow_pickle=False)
+                return malhas[nome]
+            pecas = []
+            for d in dados["pecas"]:
+                rot = malha(d["malha"] + "_partes.npy") if d.get("partes") else None
+                m = Modelo(np.asarray(malha(d["malha"] + ".npy"), dtype=np.float32).reshape(-1, 3, 3),
+                           str(d.get("caminho") or caminho), str(d["nome"]), d.get("partes"), rot)
+                m.definir(R=np.array(d["R"], dtype=np.float64).reshape(3, 3), S=np.array(d["S"], dtype=np.float64),
+                          pos=np.array(d["pos"], dtype=np.float64))
+                m.oculto = bool(d.get("oculto"))
+                pecas.append(m)
+    except (KeyError, ValueError, TypeError, zipfile.BadZipFile) as ex:
+        raise ValueError(T("Este arquivo de mesa está corrompido ou não é do MeshDeck.")) from ex
+    if not pecas:
+        raise ValueError(T("Esta mesa está vazia."))
+    return pecas
+
+
 # ---- arquivos .zip ----
 LIMITE_ZIP = 1024 * 1024 * 1024  # 1 GB por peça
 
@@ -736,12 +997,25 @@ def carregar_para_miniatura(caminho):
 
 
 # ---- miniaturas (desenhadas só com numpy, sem placa de vídeo) ----
-def miniatura(tris, tam=160, cor=(0.31, 0.76, 0.97), yaw=-55.0, pitch=28.0):
-    """Desenha o modelo em vista isométrica e devolve uma imagem RGBA (tam x tam) em uint8."""
+BRILHO_MINIATURA = 1.15   # luz mais forte que a miniatura guarda (255 = 1,15)
+
+
+def tingir(cinza, cor):
+    """Miniatura neutra (tam, tam, 2: luz e transparência) -> RGBA na cor escolhida."""
+    luz = cinza[..., 0].astype(np.float32) * BRILHO_MINIATURA
+    out = np.empty(cinza.shape[:2] + (4,), dtype=np.uint8)
+    for k in range(3):
+        out[..., k] = np.minimum(luz * cor[k], 255.0)
+    out[..., 3] = cinza[..., 1]
+    return out
+
+
+def miniatura(tris, tam=160, yaw=-55.0, pitch=28.0):
+    """Desenha o modelo em vista isométrica, sem cor: (tam, tam, 2) em uint8 = luz e transparência."""
     t = np.asarray(tris, dtype=np.float32).reshape(-1, 3, 3)
     rng = np.random.default_rng(0)
-    if len(t) > 600000:
-        t = t[rng.choice(len(t), 600000, replace=False)]
+    if len(t) > 1_500_000:
+        t = t[rng.permutation(len(t))[:1_500_000]]
     y, p = math.radians(yaw), math.radians(pitch)
     d = np.array([math.cos(p) * math.cos(y), math.cos(p) * math.sin(y), math.sin(p)])
     s = np.cross(-d, [0.0, 0.0, 1.0])
@@ -769,10 +1043,27 @@ def miniatura(tris, tam=160, cor=(0.31, 0.76, 0.97), yaw=-55.0, pitch=28.0):
     e1x, e1y = X[:, 1] - X[:, 0], Y[:, 1] - Y[:, 0]
     e2x, e2y = X[:, 2] - X[:, 0], Y[:, 2] - Y[:, 0]
     area = 0.5 * np.abs(e1x * e2y - e1y * e2x)
+    # triângulos grandes: pintados pixel por pixel (sorteando pontos sobrariam furos)
+    grandes = np.flatnonzero(area > 400)
+    exatos = []
+    for g in (grandes if len(grandes) <= 4000 else ()):
+        x0, x1 = max(0, int(X[g].min())), min(S - 1, int(X[g].max()) + 1)
+        y0, y1 = max(0, int(Y[g].min())), min(S - 1, int(Y[g].max()) + 1)
+        if x1 < x0 or y1 < y0:
+            continue
+        gx, gy = np.meshgrid(np.arange(x0, x1 + 1) + 0.5, np.arange(y0, y1 + 1) + 0.5)
+        det = float(e1x[g] * e2y[g] - e2x[g] * e1y[g])
+        b1 = ((gx - X[g, 0]) * e2y[g] - (gy - Y[g, 0]) * e2x[g]) / det
+        b2 = ((gy - Y[g, 0]) * e1x[g] - (gx - X[g, 0]) * e1y[g]) / det
+        d_ = (b1 >= -1e-4) & (b2 >= -1e-4) & (b1 + b2 <= 1.0001)
+        exatos.append((gx[d_], gy[d_], Z[g, 0] + b1[d_] * (Z[g, 1] - Z[g, 0]) + b2[d_] * (Z[g, 2] - Z[g, 0]),
+                       np.full(int(d_.sum()), luz[g])))
     k = np.clip(np.ceil(area * 4.0), 1, 20000).astype(np.int64)
+    if exatos:
+        k[grandes] = 0
     total = int(k.sum())
-    if total > 6_000_000:
-        k = np.maximum(1, (k * (6_000_000 / total)).astype(np.int64))
+    if total > 3_000_000:
+        k = np.maximum(1, (k * (3_000_000 / total)).astype(np.int64))
     idx = np.repeat(np.arange(len(t)), k)
     r1 = rng.random(len(idx), dtype=np.float32)
     r2 = rng.random(len(idx), dtype=np.float32)
@@ -787,33 +1078,35 @@ def miniatura(tris, tam=160, cor=(0.31, 0.76, 0.97), yaw=-55.0, pitch=28.0):
     py = np.concatenate([ponto(Y), Y.ravel()])
     pz = np.concatenate([ponto(Z), Z.ravel()])
     pl = np.concatenate([luz[idx], np.repeat(luz, 3)])
+    if exatos:
+        px, py, pz, pl = (np.concatenate([a] + [e[i] for e in exatos]).astype(np.float32)
+                          for i, a in enumerate((px, py, pz, pl)))
     ix, iy = px.astype(np.int64), py.astype(np.int64)
     ok = (ix >= 0) & (ix < S) & (iy >= 0) & (iy < S)
     pix, pz, pl = iy[ok] * S + ix[ok], pz[ok], pl[ok]
-    ordem = np.lexsort((-pz, pix))           # por pixel, o mais perto primeiro
-    ps = pix[ordem]
-    primeiro = np.r_[True, ps[1:] != ps[:-1]]
-    vis = ordem[primeiro]
+    fundo = np.full(S * S, -np.inf, dtype=pz.dtype)   # por pixel, fica só o ponto mais perto
+    np.maximum.at(fundo, pix, pz)
+    vis = pz >= fundo[pix]
 
-    img = np.zeros((S * S, 4), dtype=np.float32)
-    img[pix[vis], :3] = np.clip(np.asarray(cor, dtype=np.float32)[None, :] * pl[vis, None], 0, 1)
-    img[pix[vis], 3] = 1.0
-    img = img.reshape(S, S, 4)
+    img = np.zeros((S * S, 2), dtype=np.float32)
+    img[pix[vis], 0] = np.clip(pl[vis], 0, BRILHO_MINIATURA)
+    img[pix[vis], 1] = 1.0
+    img = img.reshape(S, S, 2)
 
     # tapa furinhos de 1 pixel
-    a = img[..., 3]
+    a = img[..., 1]
     pad = np.pad(img, ((1, 1), (1, 1), (0, 0)))
     viz = sum(pad[1 + dy:S + 1 + dy, 1 + dx:S + 1 + dx] for dy in (-1, 0, 1) for dx in (-1, 0, 1)
               if dy or dx)
-    furo = (a == 0) & (viz[..., 3] >= 5)
-    img[furo, :3] = viz[furo, :3] / viz[furo, 3:4]
-    img[furo, 3] = 1.0
+    furo = (a == 0) & (viz[..., 1] >= 5)
+    img[furo, 0] = viz[furo, 0] / viz[furo, 1]
+    img[furo, 1] = 1.0
 
     # reduz pela metade (média de 2x2)
-    img = img.reshape(tam, 2, tam, 2, 4)
-    alfa = img[..., 3].mean(axis=(1, 3))
-    rgb = (img[..., :3] * img[..., 3:4]).sum(axis=(1, 3)) / np.maximum(img[..., 3].sum(axis=(1, 3)), 1e-6)[..., None]
-    out = np.dstack([rgb, alfa])
+    img = img.reshape(tam, 2, tam, 2, 2)
+    soma = img[..., 1].sum(axis=(1, 3))
+    luz = (img[..., 0] * img[..., 1]).sum(axis=(1, 3)) / np.maximum(soma, 1e-6)
+    out = np.dstack([luz / BRILHO_MINIATURA, soma / 4])
     return np.ascontiguousarray((np.clip(out, 0, 1) * 255).astype(np.uint8))
 
 
@@ -821,11 +1114,12 @@ def miniatura(tris, tam=160, cor=(0.31, 0.76, 0.97), yaw=-55.0, pitch=28.0):
 #  PARTE 2 - JANELA
 # ===========================================================================
 
-import json
 import html
 import errno
 import time
+import copy
 import shutil
+from collections import OrderedDict
 import hashlib
 import threading
 import urllib.request
@@ -834,19 +1128,21 @@ import subprocess
 import OpenGL
 OpenGL.ERROR_CHECKING = False
 from OpenGL import GL as gl
+from PySide6.QtOpenGL import QOpenGLFramebufferObject, QOpenGLFramebufferObjectFormat
 
-from PySide6.QtCore import (Qt, QSettings, QTimer, Signal, QObject, QRunnable, QThreadPool, QSize, QLocale,
-                            QProcess, QRectF, QEvent, QMimeData, QUrl, QByteArray, QFile, QPoint, QPointF)
-from PySide6.QtGui import (QSurfaceFormat, QColor, QIcon, QAction, QKeySequence, QPalette, QImage,
+from PySide6.QtCore import (Qt, QSettings, QTimer, Signal, QObject, QThreadPool, QSize, QLocale,
+                            QProcess, QRectF, QEvent, QMimeData, QUrl, QByteArray, QFile, QPoint, QPointF,
+                            QVariantAnimation, QEasingCurve, QEventLoop)
+from PySide6.QtGui import (QGuiApplication, QSurfaceFormat, QColor, QIcon, QAction, QKeySequence, QPalette, QImage,
                            QPixmap, QPainter, QFont, QCursor, QPen, QDrag, QBrush, QShortcut, QPainterPath, QDesktopServices, QActionGroup)
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QToolButton, QDoubleSpinBox,
     QCheckBox, QComboBox, QGroupBox, QGridLayout, QVBoxLayout, QHBoxLayout, QScrollArea,
-    QFileDialog, QMessageBox, QColorDialog, QFrame, QTabWidget, QListWidget, QListWidgetItem,
+    QFileDialog, QMessageBox, QColorDialog, QFrame, QListWidget, QListWidgetItem,
     QListView, QAbstractItemView, QLineEdit, QMenu, QDialog, QDialogButtonBox, QStackedWidget,
     QButtonGroup, QSizePolicy, QSlider, QTabBar, QSplitter, QStyledItemDelegate, QProgressDialog,
-    QToolTip, QTreeWidget, QTreeWidgetItem, QProgressBar,
+    QToolTip, QTreeWidget, QTreeWidgetItem, QTreeWidgetItemIterator, QProgressBar, QAbstractButton, QStyle,
 )
 
 AUTOR = "DarkDragonal"
@@ -857,7 +1153,7 @@ MESA_PADRAO = (220.0, 220.0, 250.0)
 FORMATOS_EXPORTAR = {"stl": "STL (.stl)…", "3mf": "3MF (.3mf)…", "obj": "OBJ (.obj)…", "ply": "PLY (.ply)…"}   # mesa genérica (largura, profundidade, altura em mm)   # nome do programa (não se traduz)
 # as pastas de dados e as configurações continuam com o nome antigo "VisualizadorSTL"
 # para quem atualizar não perder o cache de miniaturas nem as preferências
-VERSAO = "1.10"
+VERSAO = "1.11"
 COR_DESTAQUE = "#00ae9b"
 CORES_EIXOS = ((0.95, 0.32, 0.32), (0.36, 0.86, 0.36), (0.38, 0.58, 1.0))
 COR_HOVER = (1.0, 0.85, 0.2)
@@ -1055,7 +1351,7 @@ def salvar_ply(caminho, tris):
         f.write(reg.tobytes())
 
 
-EXTENSOES_ABRIR = FORMATOS + (".zip",)
+EXTENSOES_ABRIR = FORMATOS + (".zip", EXT_MESA)
 
 
 def nome_app():
@@ -1064,7 +1360,7 @@ def nome_app():
 
 def filtro_arquivos():
     t = T("Modelos 3D")
-    return (f"{t} (*.stl *.3mf *.obj *.ply *.zip);;STL (*.stl);;3MF (*.3mf);;OBJ (*.obj);;PLY (*.ply);;"
+    return (f"{t} (*.stl *.3mf *.obj *.ply *.zip *{EXT_MESA});;{T('Mesa do MeshDeck')} (*{EXT_MESA});;STL (*.stl);;3MF (*.3mf);;OBJ (*.obj);;PLY (*.ply);;"
             f"ZIP (*.zip);;{T('Todos os arquivos')} (*.*)")
 
 
@@ -1125,6 +1421,138 @@ def _dist_ponto_segmento(p, a, b):
 # ---------------------------------------------------------------------------
 #  Área 3D
 # ---------------------------------------------------------------------------
+def formato_gl():
+    fmt = QSurfaceFormat()
+    fmt.setDepthBufferSize(24)
+    fmt.setSamples(4)
+    return fmt
+
+
+VS_PECA = """#version 120
+varying vec3 N; varying vec3 P;
+void main() {
+    N = gl_NormalMatrix * gl_Normal;
+    P = (gl_ModelViewMatrix * gl_Vertex).xyz;
+    gl_Position = ftransform();
+}"""
+FS_PECA = """#version 120
+varying vec3 N; varying vec3 P;
+uniform vec3 cor; uniform vec3 cima;
+void main() {
+    vec3 n = normalize(N);
+    vec3 v = normalize(-P);
+    if (dot(n, v) < 0.0) n = -n;
+    vec3 l1 = normalize(vec3(-0.45, 0.65, 0.9));
+    vec3 l2 = normalize(vec3(0.75, 0.05, 0.55));
+    float ceu = 0.5 + 0.5 * dot(n, cima);
+    vec3 luz = mix(vec3(0.17, 0.17, 0.20), vec3(0.36, 0.38, 0.42), ceu);
+    luz += vec3(0.62, 0.61, 0.59) * max(dot(n, l1), 0.0);
+    luz += vec3(0.16, 0.17, 0.20) * max(dot(n, l2), 0.0);
+    float brilho = pow(max(dot(n, normalize(l1 + v)), 0.0), 42.0) * 0.20;
+    float borda = pow(1.0 - max(dot(n, v), 0.0), 3.0) * (0.10 + 0.14 * ceu);
+    gl_FragColor = vec4(cor * luz + vec3(brilho) + (cor * 0.6 + 0.4) * borda, 1.0);
+}"""
+VS_SOMBRA = """#version 120
+varying float z;
+void main() { z = gl_Vertex.w; vec4 p = gl_ModelViewMatrix * gl_Vertex; z = p.z; gl_Position = ftransform(); }"""
+FS_SOMBRA = """#version 120
+varying float z; uniform float alcance;
+void main() { float a = exp(-max(-z, 0.0) / alcance); gl_FragColor = vec4(a, a, a, a); }"""
+VS_TELA = """#version 120
+varying vec2 uv;
+void main() { uv = gl_Vertex.xy * 0.5 + 0.5; gl_Position = vec4(gl_Vertex.xy, 0.0, 1.0); }"""
+FS_BORRAR = """#version 120
+varying vec2 uv; uniform sampler2D tex; uniform vec2 passo;
+void main() {
+    vec4 s = vec4(0.0); float t = 0.0;
+    for (int i = -8; i <= 8; i++) { float w = exp(-float(i * i) / 28.0); s += texture2D(tex, uv + passo * float(i)) * w; t += w; }
+    gl_FragColor = s / t;
+}"""
+FS_CONTORNO = """#version 120
+varying vec2 uv; uniform sampler2D tex; uniform vec2 px; uniform vec3 cor;
+void main() {
+    float eu = texture2D(tex, uv).r; float dif = 0.0;
+    for (int i = 0; i < 16; i++) {
+        float a = float(i) * 0.3926991; float r = (i - (i / 2) * 2 == 0) ? 1.0 : 2.0;
+        float o = texture2D(tex, uv + vec2(cos(a), sin(a)) * px * r).r;
+        if (o > eu + 0.002) dif += 1.0;
+    }
+    if (dif < 0.5) discard;
+    gl_FragColor = vec4(cor, min(1.0, dif / 5.0));
+}"""
+
+
+class Pintor:
+    """Programas de desenho da placa de vídeo. Se a placa não aceitar, fica o desenho simples de antes."""
+
+    def __init__(self):
+        self.ok = False
+        try:
+            self.peca = self._programa(VS_PECA, FS_PECA)
+            self.sombra = self._programa(VS_SOMBRA, FS_SOMBRA)
+            self.borrar = self._programa(VS_TELA, FS_BORRAR)
+            self.contorno = self._programa(VS_TELA, FS_CONTORNO)
+            self.ok = True
+        except Exception as ex:
+            _registrar_erro(f"placa de vídeo sem shaders, usando o desenho simples: {ex!r}")
+
+    @staticmethod
+    def _programa(vs, fs):
+        prog = gl.glCreateProgram()
+        for tipo, fonte in ((gl.GL_VERTEX_SHADER, vs), (gl.GL_FRAGMENT_SHADER, fs)):
+            sh = gl.glCreateShader(tipo)
+            gl.glShaderSource(sh, fonte)
+            gl.glCompileShader(sh)
+            if not gl.glGetShaderiv(sh, gl.GL_COMPILE_STATUS):
+                raise RuntimeError(gl.glGetShaderInfoLog(sh))
+            gl.glAttachShader(prog, sh)
+            gl.glDeleteShader(sh)
+        gl.glLinkProgram(prog)
+        if not gl.glGetProgramiv(prog, gl.GL_LINK_STATUS):
+            raise RuntimeError(gl.glGetProgramInfoLog(prog))
+        return prog
+
+    @staticmethod
+    def valor(prog, nome, *v):
+        onde = gl.glGetUniformLocation(prog, nome)
+        (gl.glUniform1f, gl.glUniform2f, gl.glUniform3f)[len(v) - 1](onde, *[float(x) for x in v])
+
+    def usar_peca(self, cor, vis):
+        gl.glUseProgram(self.peca)
+        self.valor(self.peca, "cor", *cor)
+        self.valor(self.peca, "cima", *vis[:3, 2])
+
+    @staticmethod
+    def tela_cheia():
+        gl.glBegin(gl.GL_QUADS)
+        for x, y in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+            gl.glVertex2f(x, y)
+        gl.glEnd()
+
+
+def triangulos_vbo(vbo, qtd):
+    gl.glEnableClientState(gl.GL_VERTEX_ARRAY)
+    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo[0])
+    gl.glVertexPointer(3, gl.GL_FLOAT, 0, None)
+    gl.glEnableClientState(gl.GL_NORMAL_ARRAY)
+    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo[1])
+    gl.glNormalPointer(gl.GL_FLOAT, 0, None)
+    gl.glDrawArrays(gl.GL_TRIANGLES, 0, qtd)
+    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, 0)
+    gl.glDisableClientState(gl.GL_VERTEX_ARRAY)
+    gl.glDisableClientState(gl.GL_NORMAL_ARRAY)
+
+
+def criar_vbo(v, n):
+    v, n = np.ascontiguousarray(v, dtype=np.float32), np.ascontiguousarray(n, dtype=np.float32)
+    vbo = gl.glGenBuffers(2)
+    for b, dados in zip(vbo, (v, n)):
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, b)
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, dados.nbytes, dados, gl.GL_STATIC_DRAW)
+    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, 0)
+    return vbo
+
+
 class Visor(QOpenGLWidget):
     FOV = 35.0
     VISTAS = {"iso": (-55.0, 28.0), "frente": (-90.0, 0.0), "topo": (-90.0, 89.0),
@@ -1164,6 +1592,20 @@ class Visor(QOpenGLWidget):
         self._sem_controles = False
         self._moveu = False
         self._inicio_clique = None
+        self.pintor = None
+        self._fbo_sombra = self._fbo_contorno = None
+        self._chave_sombra = None
+        self._quadros = []            # hora dos últimos desenhos (medidor)
+        self._anim = QVariantAnimation(self)      # a câmera desliza de uma vista para outra
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.setDuration(320)
+        self._anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._anim.valueChanged.connect(self._passo_camera)
+        self._de = self._para = None
+        self._giro = QTimer(self)     # giro automático
+        self._giro.setInterval(16)
+        self._giro.timeout.connect(self._passo_giro)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
         self.setMinimumSize(400, 300)
@@ -1182,7 +1624,7 @@ class Visor(QOpenGLWidget):
         self.dica = QLabel(T("Arraste um modelo 3D para cá\n(.stl  .3mf  .obj  .ply  .zip)\nou use  “Abrir…”"), self)
         self.dica.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.dica.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.dica.setStyleSheet("color: rgba(255,255,255,150); font-size: 18px; background: transparent;")
+        self.dica.setObjectName("dica3d")
 
         self.pilula = QLabel(self)
         self.pilula.setObjectName("pilula")
@@ -1205,8 +1647,22 @@ class Visor(QOpenGLWidget):
         b = QToolButton()
         b.setText("⛶")
         b.setToolTip(T("Ajustar à tela (F ou duplo clique)"))
-        b.clicked.connect(self.enquadrar)
+        b.clicked.connect(lambda _=False: self.enquadrar(True))
         lay.addWidget(b)
+        self.b_giro = QToolButton()
+        self.b_giro.setText("⟳")
+        self.b_giro.setCheckable(True)
+        self.b_giro.setToolTip(T("Girar sozinho (clique na mesa para parar)"))
+        self.b_giro.toggled.connect(self._ligar_giro)
+        lay.addWidget(self.b_giro)
+
+        self.lb_medidor = QLabel(self)
+        self.lb_medidor.setObjectName("medidor")
+        self.lb_medidor.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.lb_medidor.hide()
+        self._t_medidor = QTimer(self)
+        self._t_medidor.setInterval(300)
+        self._t_medidor.timeout.connect(self._atualizar_medidor)
 
         self.lb_arrasto = QLabel(self)
         self.lb_arrasto.setObjectName("bolha")
@@ -1224,8 +1680,7 @@ class Visor(QOpenGLWidget):
         lay = QHBoxLayout(self.aviso_partes)
         lay.setContentsMargins(14, 6, 6, 6)
         lay.setSpacing(8)
-        ic = QLabel()
-        ic.setPixmap(icone_mesa("separar").pixmap(18, 18))
+        ic = rotulo_icone("separar", 18)
         lay.addWidget(ic)
         self.lb_aviso_partes = QLabel("")
         lay.addWidget(self.lb_aviso_partes)
@@ -1240,6 +1695,23 @@ class Visor(QOpenGLWidget):
         lay.addWidget(b)
         self.aviso_partes.hide()
         self._atualizar_barras()
+
+    def mostrar_medidor(self, sim):
+        self.lb_medidor.setVisible(sim)
+        (self._t_medidor.start if sim else self._t_medidor.stop)()
+        self._atualizar_medidor()
+
+    def _atualizar_medidor(self):
+        if not self.lb_medidor.isVisibleTo(self):
+            return
+        tri = sum(len(m.original) for m in self.cena.pecas if not m.oculto)
+        agora = time.perf_counter()
+        q = [t for t in self._quadros if agora - t < 1.0]
+        fps = (len(q) - 1) / (q[-1] - q[0]) if len(q) > 4 and agora - q[-1] < 0.35 else None
+        self.lb_medidor.setText(T("{n} triângulos", n=num(tri, 0)) + "   ·   " +
+                                (f"{fps:.0f} FPS" if fps else T("parado")))
+        self.lb_medidor.adjustSize()
+        self.lb_medidor.move(12, self.height() - self.lb_medidor.height() - 12)
 
     def mostrar_aviso_partes(self, texto):
         self.lb_aviso_partes.setText(texto)
@@ -1291,6 +1763,7 @@ class Visor(QOpenGLWidget):
         self.barra_vistas.move(self.width() - self.barra_vistas.width() - 12, 12)
         self._posicionar_medida()
         self._posicionar_aviso()
+        self._atualizar_medidor()
 
     def definir_ferramenta(self, k):
         if k in ("mover", "girar", "escala") and self.sel is None:
@@ -1402,7 +1875,7 @@ class Visor(QOpenGLWidget):
         for peca in self.cena.pecas:
             if getattr(peca, "oculto", False):
                 continue
-            r = raio_toca_triangulos(o, d, peca.atual, com_indice=True)
+            r = peca.tocar(o, d)
             if r is not None and (melhor is None or r[0] < melhor[0]):
                 melhor = (r[0], peca, r[1])
         if melhor is None:
@@ -1413,36 +1886,78 @@ class Visor(QOpenGLWidget):
 
     def _faces_planas(self, peca, k):
         """Triângulos da mesma face plana do triângulo k (mesma direção e mesmo plano)."""
+        g = getattr(self, "_face_guardada", None)
+        if g is not None and g[0] is peca and g[1] == peca.versao and k in g[2]:
+            return g[3]
         n = peca.normais[k]
         p0 = peca.atual[k, 0]
         mesma = (peca.normais @ n > 0.9995) & (np.abs((peca.atual[:, 0] - p0) @ n) < 0.05)
         idx = np.flatnonzero(mesma)
         if len(idx) > 60000:
             idx = np.array([k])
-        return peca.atual[idx], n.copy()
+        r = (peca.atual[idx], n.copy())
+        self._face_guardada = (peca, peca.versao, set(idx.tolist()), r)
+        return r
 
-    def enquadrar(self):
+    def enquadrar(self, animado=False):
         mn, mx = self.cena.limites()
         if mn is not None:
-            self.alvo = (mn + mx) / 2
+            alvo = (mn + mx) / 2
             raio = max(float(np.linalg.norm(mx - mn)) / 2, 1.0)
         else:
-            self.alvo = np.zeros(3)
+            alvo = np.zeros(3)
             raio = float(np.linalg.norm(self.mesa[:2])) / 2
         aspecto = max(self.width(), 1) / max(self.height(), 1)
         dist = raio / math.sin(math.radians(self.FOV / 2)) * 1.15
         if aspecto < 1:
             dist /= aspecto
-        self.dist = dist
-        self.update()
+        self._ir_camera(self.yaw, self.pitch, alvo, dist, animado)
 
     def vista(self, nome):
-        self.yaw, self.pitch = self.VISTAS[nome]
-        self.enquadrar()
+        yaw, pitch = self.VISTAS[nome]
+        self.b_giro.setChecked(False)
+        antes = self.yaw, self.pitch, self.alvo, self.dist
+        self.yaw, self.pitch = yaw, pitch
+        self.enquadrar()                       # calcula onde a câmera vai parar...
+        fim = self.yaw, self.pitch, self.alvo, self.dist
+        self.yaw, self.pitch, self.alvo, self.dist = antes
+        self._ir_camera(*fim, True)            # ...e desliza até lá
+
+    def _ir_camera(self, yaw, pitch, alvo, dist, animado):
+        self._anim.stop()
+        if not animado or not self.isVisible():
+            self.yaw, self.pitch, self.alvo, self.dist = yaw, pitch, alvo, dist
+            self.update()
+            return
+        self.yaw = yaw + (self.yaw - yaw + 180) % 360 - 180     # pelo caminho mais curto
+        self._de = (self.yaw, self.pitch, self.alvo.copy(), self.dist)
+        self._para = (yaw, pitch, alvo, dist)
+        self._anim.start()
+
+    def _passo_camera(self, t):
+        if self._de is None:
+            return
+        self.yaw, self.pitch, self.alvo = (a + (b - a) * t for a, b in zip(self._de[:3], self._para[:3]))
+        self.dist = self._de[3] * (self._para[3] / self._de[3]) ** t
+        self.update()
+
+    def _ligar_giro(self, sim):
+        self._anim.stop()
+        (self._giro.start if sim else self._giro.stop)()
+        self._t_giro = time.perf_counter()
+
+    def _passo_giro(self):
+        agora = time.perf_counter()
+        dt, self._t_giro = min(0.1, agora - self._t_giro), agora
+        if self.isVisible():
+            self.yaw += 28.0 * dt
+            self.update()
 
     # ---- OpenGL ----
     def initializeGL(self):
         self._gpu = {}                # contexto novo: buffers antigos não valem mais
+        self._fbo_sombra = self._fbo_contorno = self._chave_sombra = None
+        self.pintor = Pintor()
         gl.glEnable(gl.GL_DEPTH_TEST)
         gl.glEnable(gl.GL_MULTISAMPLE)
         gl.glEnable(gl.GL_NORMALIZE)
@@ -1474,25 +1989,187 @@ class Visor(QOpenGLWidget):
                 del self._gpu[chave]
         for m in self.cena.pecas:
             e = self._gpu.get(id(m))
-            if e is not None and e[1] == m.versao:
+            suave = m.suaves is not None
+            if e is not None and e[1] == suave:    # mover, girar e escalar não mexem nos dados da placa
                 continue
             if e is not None:
                 try:
                     gl.glDeleteBuffers(2, e[2])
                 except Exception:
                     pass
-            v = np.ascontiguousarray(m.atual.reshape(-1, 3), dtype=np.float32)
-            n = np.ascontiguousarray(np.repeat(m.normais, 3, axis=0), dtype=np.float32)
-            vbo = gl.glGenBuffers(2)
-            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo[0])
-            gl.glBufferData(gl.GL_ARRAY_BUFFER, v.nbytes, v, gl.GL_STATIC_DRAW)
-            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo[1])
-            gl.glBufferData(gl.GL_ARRAY_BUFFER, n.nbytes, n, gl.GL_STATIC_DRAW)
-            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, 0)
-            self._gpu[id(m)] = [m, m.versao, vbo, len(v)]
+            v, n = m.para_gpu()
+            self._gpu[id(m)] = [m, suave, criar_vbo(v, n), len(v)]
+
+    def _matriz_peca(self, m):
+        if m is self.sel and self._prev is not None:
+            return self._prev["G"]
+        if id(m) in self._prev_extra:
+            return self._prev_extra[id(m)]["G"]
+        return m.matriz()
+
+    def _visiveis(self):
+        return [m for m in self.cena.pecas if not m.oculto and self._gpu.get(id(m), (0, 0, 0, 0))[3]]
+
+    # ---- sombra na mesa ----
+    TAM_SOMBRA = 384
+
+    def _preparar_sombra(self):
+        """Vê as peças de baixo para cima e borra: vira a sombra em volta do que encosta na mesa."""
+        pecas = [m for m in self._visiveis()]
+        if not pecas:
+            self._chave_sombra = None
+            return
+        chave = tuple((id(m), self._matriz_peca(m).tobytes()) for m in pecas)
+        if self._chave_sombra is not None and self._chave_sombra[0] == chave:
+            return
+        caixas = [self._caixa(m) for m in pecas]
+        mn, mx = np.min([c[0] for c in caixas], 0), np.max([c[1] for c in caixas], 0)
+        maior = float(max(mx[0] - mn[0], mx[1] - mn[1], 1.0))
+        menor = min(float(max(c[1][0] - c[0][0], c[1][1] - c[0][1])) for c in caixas)
+        espalha = float(np.clip(menor * 0.12, 1.5, 14.0))          # largura do borrão, em mm
+        lado = maior / 2 + espalha * 3
+        cx, cy = (mn[0] + mx[0]) / 2, (mn[1] + mx[1]) / 2
+        if self._fbo_sombra is None:
+            self._fbo_sombra = [QOpenGLFramebufferObject(self.TAM_SOMBRA, self.TAM_SOMBRA) for _ in range(2)]
+            for f in self._fbo_sombra:
+                gl.glBindTexture(gl.GL_TEXTURE_2D, f.texture())
+                for k, v in ((gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR), (gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR),
+                             (gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE), (gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE)):
+                    gl.glTexParameteri(gl.GL_TEXTURE_2D, k, v)
+        a, b = self._fbo_sombra
+        gl.glViewport(0, 0, self.TAM_SOMBRA, self.TAM_SOMBRA)
+        gl.glDisable(gl.GL_DEPTH_TEST)
+        gl.glDisable(gl.GL_MULTISAMPLE)
+        gl.glClearColor(0, 0, 0, 0)
+        a.bind()
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT)
+        gl.glMatrixMode(gl.GL_PROJECTION)
+        gl.glLoadIdentity()
+        gl.glOrtho(-lado, lado, -lado, lado, -1e5, 1e5)
+        gl.glMatrixMode(gl.GL_MODELVIEW)
+        gl.glEnable(gl.GL_BLEND)
+        gl.glBlendEquation(gl.GL_MAX)
+        gl.glUseProgram(self.pintor.sombra)
+        self.pintor.valor(self.pintor.sombra, "alcance", espalha * 1.6)
+        for m in pecas:
+            G = self._matriz_peca(m)
+            V = np.diag([1.0, 1.0, -1.0, 1.0])
+            V[0, 3], V[1, 3] = -cx, -cy
+            gl.glLoadMatrixf(np.ascontiguousarray((V @ G).T, dtype=np.float32))
+            triangulos_vbo(self._gpu[id(m)][2], self._gpu[id(m)][3])
+        gl.glBlendEquation(gl.GL_FUNC_ADD)
+        gl.glDisable(gl.GL_BLEND)
+        gl.glUseProgram(self.pintor.borrar)
+        gl.glUniform1i(gl.glGetUniformLocation(self.pintor.borrar, "tex"), 0)
+        gl.glActiveTexture(gl.GL_TEXTURE0)
+        p = espalha / (2 * lado) / 4.0
+        for alvo, fonte, passo in ((b, a, (p, 0)), (a, b, (0, p))):
+            alvo.bind()
+            gl.glBindTexture(gl.GL_TEXTURE_2D, fonte.texture())
+            self.pintor.valor(self.pintor.borrar, "passo", *passo)
+            self.pintor.tela_cheia()
+        gl.glUseProgram(0)
+        gl.glBindTexture(gl.GL_TEXTURE_2D, 0)
+        gl.glEnable(gl.GL_DEPTH_TEST)
+        gl.glEnable(gl.GL_MULTISAMPLE)
+        self._voltar_tela()
+        self._chave_sombra = (chave, cx, cy, lado)
+
+    def _voltar_tela(self):
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self._tela_atual)
+        gl.glViewport(*self._viewport)
+
+    def _desenhar_sombra(self):
+        if self._chave_sombra is None:
+            return
+        _, cx, cy, lado = self._chave_sombra
+        w, d = self.mesa[0] / 2, self.mesa[1] / 2
+        x0, x1, y0, y1 = max(-w, cx - lado), min(w, cx + lado), max(-d, cy - lado), min(d, cy + lado)
+        if x1 <= x0 or y1 <= y0:
+            return
+        gl.glColorMask(True, True, True, False)     # a janela em si não fica transparente
+        gl.glEnable(gl.GL_BLEND)
+        gl.glBlendFunc(gl.GL_ZERO, gl.GL_ONE_MINUS_SRC_ALPHA)
+        gl.glEnable(gl.GL_TEXTURE_2D)
+        gl.glTexEnvi(gl.GL_TEXTURE_ENV, gl.GL_TEXTURE_ENV_MODE, gl.GL_MODULATE)
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self._fbo_sombra[0].texture())
+        gl.glColor4f(1, 1, 1, 0.45 if Tema.claro else 0.72)
+        gl.glEnable(gl.GL_CULL_FACE)
+        gl.glDepthMask(gl.GL_FALSE)
+        gl.glBegin(gl.GL_QUADS)
+        for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
+            gl.glTexCoord2f((x - cx) / (2 * lado) + 0.5, (y - cy) / (2 * lado) + 0.5)
+            gl.glVertex3f(x, y, -0.05)
+        gl.glEnd()
+        gl.glDepthMask(gl.GL_TRUE)
+        gl.glDisable(gl.GL_CULL_FACE)
+        gl.glDisable(gl.GL_TEXTURE_2D)
+        gl.glBindTexture(gl.GL_TEXTURE_2D, 0)
+        gl.glDisable(gl.GL_BLEND)
+        gl.glColorMask(True, True, True, True)
+
+    # ---- contorno da peça selecionada ----
+    def _desenhar_contorno(self, proj, vis):
+        grupo = [m for m in self.cena.grupo() if not m.oculto and id(m) in self._gpu]
+        if not grupo:
+            return
+        _, _, w, h = self._viewport
+        if self._fbo_contorno is None or self._fbo_contorno.width() != w or self._fbo_contorno.height() != h:
+            f = QOpenGLFramebufferObjectFormat()
+            f.setAttachment(QOpenGLFramebufferObject.Attachment.Depth)
+            self._fbo_contorno = QOpenGLFramebufferObject(w, h, f)
+        self._fbo_contorno.bind()
+        gl.glViewport(0, 0, w, h)
+        gl.glDisable(gl.GL_MULTISAMPLE)
+        gl.glDisable(gl.GL_LIGHTING)
+        gl.glClearColor(0, 0, 0, 0)
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
+        for i, m in enumerate(grupo):
+            gl.glPushMatrix()
+            gl.glMultMatrixf(np.ascontiguousarray(self._matriz_peca(m).T, dtype=np.float32))
+            gl.glColor3f(0.2 + 0.8 * ((i * 37) % 97) / 97, 0, 0)
+            triangulos_vbo(self._gpu[id(m)][2], self._gpu[id(m)][3])
+            gl.glPopMatrix()
+        gl.glEnable(gl.GL_MULTISAMPLE)
+        self._voltar_tela()
+        gl.glColorMask(True, True, True, False)
+        gl.glDisable(gl.GL_DEPTH_TEST)
+        gl.glEnable(gl.GL_BLEND)
+        gl.glBlendFunc(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA)
+        prog = self.pintor.contorno
+        gl.glUseProgram(prog)
+        gl.glUniform1i(gl.glGetUniformLocation(prog, "tex"), 0)
+        esp = 1.25 * self.devicePixelRatioF()
+        self.pintor.valor(prog, "px", esp / w, esp / h)
+        self.pintor.valor(prog, "cor", *((0.95, 0.52, 0.0) if Tema.claro else COR_HOVER))
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self._fbo_contorno.texture())
+        self.pintor.tela_cheia()
+        gl.glBindTexture(gl.GL_TEXTURE_2D, 0)
+        gl.glUseProgram(0)
+        gl.glDisable(gl.GL_BLEND)
+        gl.glColorMask(True, True, True, True)
+        gl.glEnable(gl.GL_DEPTH_TEST)
 
     def paintGL(self):
         self._sincronizar_gpu()
+        self._quadros = self._quadros[-90:] + [time.perf_counter()]
+        self._tela_atual = int(gl.glGetIntegerv(gl.GL_FRAMEBUFFER_BINDING))
+        self._viewport = [int(x) for x in gl.glGetIntegerv(gl.GL_VIEWPORT)]
+        gl.glColorMask(True, True, True, True)
+        gl.glDepthMask(True)
+        gl.glDisable(gl.GL_SCISSOR_TEST)
+        gl.glDisable(gl.GL_BLEND)          # o Qt usa a mesma placa e pode deixar isto ligado
+        gl.glBlendFunc(gl.GL_ONE, gl.GL_ZERO)
+        sombra = False
+        if self.pintor.ok and self.mostrar_mesa and self.modo != 1:
+            try:
+                self._preparar_sombra()
+                sombra = True
+            except Exception as ex:
+                _registrar_erro(f"sombra da mesa: {ex!r}")
+                self.pintor.ok = False
+                gl.glUseProgram(0)
+                self._voltar_tela()
         gl.glClearColor(0.12, 0.13, 0.15, 1.0)
         gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
         self._desenhar_fundo()
@@ -1507,12 +2184,17 @@ class Visor(QOpenGLWidget):
         gl.glLightfv(gl.GL_LIGHT1, gl.GL_POSITION, (0.6, -0.4, 0.5, 0.0))
         gl.glLoadMatrixf(np.ascontiguousarray(vis.T, dtype=np.float32))
 
+        self._vis = vis
         if self.mostrar_mesa:
             self._desenhar_mesa()
+            if sombra:
+                self._desenhar_sombra()
         for m in self.cena.pecas:
             if not getattr(m, "oculto", False):
                 self._desenhar_peca(m)
         if not self._sem_controles:
+            if self.pintor.ok and len(self.cena.pecas) > 1:
+                self._desenhar_contorno(proj, vis)
             self._desenhar_selecao()
             self._desenhar_medidas()
             self._desenhar_controles()
@@ -1525,10 +2207,10 @@ class Visor(QOpenGLWidget):
         gl.glMatrixMode(gl.GL_MODELVIEW)
         gl.glLoadIdentity()
         gl.glBegin(gl.GL_QUADS)
-        gl.glColor3f(0.20, 0.22, 0.25)
+        gl.glColor3f(*Tema.gl("ceu"))
         gl.glVertex2f(-1, 1)
         gl.glVertex2f(1, 1)
-        gl.glColor3f(0.09, 0.10, 0.11)
+        gl.glColor3f(*Tema.gl("chao"))
         gl.glVertex2f(1, -1)
         gl.glVertex2f(-1, -1)
         gl.glEnd()
@@ -1541,7 +2223,7 @@ class Visor(QOpenGLWidget):
 
         # placa (só aparece vista de cima)
         gl.glEnable(gl.GL_CULL_FACE)
-        gl.glColor3f(0.17, 0.18, 0.20)
+        gl.glColor3f(*Tema.gl("mesa"))
         gl.glBegin(gl.GL_QUADS)
         gl.glVertex3f(x0, y0, -0.3)
         gl.glVertex3f(x1, y0, -0.3)
@@ -1560,9 +2242,9 @@ class Visor(QOpenGLWidget):
             while k * 10 <= limite + 1e-6:
                 for pos in {k * 10, -k * 10}:
                     if k % 5 == 0:
-                        gl.glColor3f(0.36, 0.38, 0.42)
+                        gl.glColor3f(*Tema.gl("linha_forte"))
                     else:
-                        gl.glColor3f(0.25, 0.26, 0.29)
+                        gl.glColor3f(*Tema.gl("linha"))
                     if eixo_x:
                         gl.glVertex3f(pos, y0, z)
                         gl.glVertex3f(pos, y1, z)
@@ -1607,26 +2289,20 @@ class Visor(QOpenGLWidget):
             r, g, b = r * 0.45 + 0.55, g * 0.45 + 0.12, b * 0.45 + 0.12
 
         gl.glPushMatrix()
-        if m is self.sel and self._prev is not None:
-            gl.glMultMatrixf(np.ascontiguousarray(self._prev["G"].T, dtype=np.float32))
-        elif id(m) in self._prev_extra:
-            gl.glMultMatrixf(np.ascontiguousarray(self._prev_extra[id(m)]["G"].T, dtype=np.float32))
-
-        gl.glEnableClientState(gl.GL_VERTEX_ARRAY)
-        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo[0])
-        gl.glVertexPointer(3, gl.GL_FLOAT, 0, None)
-        gl.glEnableClientState(gl.GL_NORMAL_ARRAY)
-        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo[1])
-        gl.glNormalPointer(gl.GL_FLOAT, 0, None)
-
+        gl.glMultMatrixf(np.ascontiguousarray(self._matriz_peca(m).T, dtype=np.float32))
         if self.modo in (0, 2):  # sólido
-            gl.glEnable(gl.GL_LIGHTING)
             gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_FILL)
             if self.modo == 2:
                 gl.glEnable(gl.GL_POLYGON_OFFSET_FILL)
                 gl.glPolygonOffset(1.0, 1.0)
-            gl.glColor3f(r, g, b)
-            gl.glDrawArrays(gl.GL_TRIANGLES, 0, qtd)
+            if self.pintor.ok:
+                self.pintor.usar_peca((r, g, b), self._vis)
+            else:
+                gl.glEnable(gl.GL_LIGHTING)
+                gl.glColor3f(r, g, b)
+            triangulos_vbo(vbo, qtd)
+            if self.pintor.ok:
+                gl.glUseProgram(0)
             gl.glDisable(gl.GL_POLYGON_OFFSET_FILL)
 
         if self.modo in (1, 2):  # malha
@@ -1637,12 +2313,8 @@ class Visor(QOpenGLWidget):
                 gl.glColor3f(r, g, b)
             else:
                 gl.glColor3f(r * 0.45, g * 0.45, b * 0.45)
-            gl.glDrawArrays(gl.GL_TRIANGLES, 0, qtd)
+            triangulos_vbo(vbo, qtd)
             gl.glPolygonMode(gl.GL_FRONT_AND_BACK, gl.GL_FILL)
-
-        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, 0)
-        gl.glDisableClientState(gl.GL_VERTEX_ARRAY)
-        gl.glDisableClientState(gl.GL_NORMAL_ARRAY)
         gl.glDisable(gl.GL_LIGHTING)
         gl.glPopMatrix()
 
@@ -1663,13 +2335,13 @@ class Visor(QOpenGLWidget):
             gl.glEnable(gl.GL_POLYGON_OFFSET_FILL)
             gl.glPolygonOffset(-1.0, -1.0)
             gl.glColor3f(*COR_HOVER)
-            gl.glBegin(gl.GL_TRIANGLES)
-            for t in self._face[0]:
-                for p in t:
-                    gl.glVertex3f(*p)
-            gl.glEnd()
+            pontos = np.ascontiguousarray(self._face[0].reshape(-1, 3), dtype=np.float32)
+            gl.glEnableClientState(gl.GL_VERTEX_ARRAY)
+            gl.glVertexPointer(3, gl.GL_FLOAT, 0, pontos)
+            gl.glDrawArrays(gl.GL_TRIANGLES, 0, len(pontos))
+            gl.glDisableClientState(gl.GL_VERTEX_ARRAY)
             gl.glDisable(gl.GL_POLYGON_OFFSET_FILL)
-        if self.sel is None or len(self.cena.pecas) < 2 or self.ferramenta == "escala":
+        if self.pintor.ok or self.sel is None or len(self.cena.pecas) < 2 or self.ferramenta == "escala":
             return
         gl.glDisable(gl.GL_LIGHTING)
         gl.glColor3f(*COR_HOVER)
@@ -2009,6 +2681,8 @@ class Visor(QOpenGLWidget):
         self._inicio_clique = p
         self._moveu = False
         self._botao = e.button()
+        self._anim.stop()
+        self.b_giro.setChecked(False)
         if e.button() != Qt.MouseButton.LeftButton or not self.cena.pecas:
             return
         if self.ferramenta in ("mover", "girar", "escala") and self.sel is not None:
@@ -2133,74 +2807,110 @@ class Visor(QOpenGLWidget):
         self.update()
 
     def wheelEvent(self, e):
+        self._anim.stop()
         passos = e.angleDelta().y() / 120.0
         self.dist = max(1.0, min(self.dist * (0.85 ** passos), 100000.0))
         self.update()
 
     def mouseDoubleClickEvent(self, e):
         if self._arr is None and self.ferramenta != "medir":
-            self.enquadrar()
+            self.enquadrar(True)
 
 
 # ---------------------------------------------------------------------------
 #  Biblioteca (pastas com miniaturas)
 # ---------------------------------------------------------------------------
-class SinaisMiniatura(QObject):
-    pronta = Signal(str, str)   # arquivo, png ("" = erro)
+class Trabalhos(QObject):
+    """Faz contas fora da janela (sem travar) e entrega o resultado de volta nela."""
+    _pronto = Signal(object, object, object)
 
-
-class TrabalhoMiniatura(QRunnable):
-    """Gera a miniatura (e as medidas) em segundo plano, sem travar a janela."""
-
-    def __init__(self, caminho, destino, cor, sinais):
+    def __init__(self, maximo=1):
         super().__init__()
-        self.caminho, self.destino, self.cor, self.sinais = caminho, destino, cor, sinais
+        self.pool = QThreadPool()
+        self.pool.setMaxThreadCount(maximo)
+        self._pronto.connect(self._entregar)
 
-    def run(self):
-        png = ""
-        try:
-            tris = carregar_para_miniatura(self.caminho)
-            img = miniatura(tris, TAM_MINIATURA, self.cor)
-            h, w, _ = img.shape
-            q = QImage(img.data, w, h, 4 * w, QImage.Format.Format_RGBA8888).copy()
-            if q.save(self.destino, "PNG"):
-                png = self.destino
-            pts = tris.reshape(-1, 3)
-            info = {"dim": [float(x) for x in (pts.max(0) - pts.min(0))], "tri": int(len(tris))}
-            with open(os.path.splitext(self.destino)[0] + ".json", "w", encoding="utf-8") as f:
-                json.dump(info, f)
-        except Exception:
-            png = png or ""
-        try:
-            self.sinais.pronta.emit(self.caminho, png)
-        except RuntimeError:
-            pass
+    def fazer(self, funcao, ao_terminar, prioridade=0):
+        """ao_terminar(resultado, erro) roda na janela."""
+        def tarefa():
+            try:
+                r, erro = funcao(), None
+            except Exception as ex:
+                r, erro = None, ex
+            try:
+                self._pronto.emit(ao_terminar, r, erro)
+            except RuntimeError:   # o programa já está fechando
+                pass
+        self.pool.start(tarefa, prioridade)
+
+    def _entregar(self, ao_terminar, r, erro):
+        ao_terminar(r, erro)
+
+
+class ResumoPastas(QObject):
+    """Conta os modelos das pastas em segundo plano e lembra o resultado."""
+    pronto = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.trabalhos = Trabalhos(2)
+        self.dados = {}          # pasta -> (qtd, exemplos, bytes, subpastas, esconder)
+        self._pedidos = {}       # pasta -> hora do último pedido
+
+    def pedir(self, pasta):
+        """O que já se sabe da pasta (ou None); se estiver velho, manda contar de novo."""
+        agora = time.monotonic()
+        if agora - self._pedidos.get(pasta, -1e9) > 2.0:
+            self._pedidos[pasta] = agora
+
+            def contar():
+                r = resumo_da_pasta(pasta)
+                return r + (r[0] == 0 and not _so_pastas_vazias(pasta),)
+            self.trabalhos.fazer(contar, lambda r, erro: self._chegou(pasta, r))
+        return self.dados.get(pasta)
+
+    def _chegou(self, pasta, r):
+        if r is not None and self.dados.get(pasta) != r:
+            self.dados[pasta] = r
+            self.pronto.emit(pasta)
+
+    def esquecer(self):
+        self._pedidos.clear()
 
 
 class Miniaturas(QObject):
-    """Faz e guarda as miniaturas; usado pela tela Biblioteca e pela aba Biblioteca."""
-    pronta = Signal(str, str)
+    """
+    Faz e guarda as miniaturas; usado pela tela Biblioteca e pela aba Biblioteca.
+    No disco elas ficam sem cor; a cor escolhida é aplicada na hora de mostrar.
+    """
+    pronta = Signal(str)            # a miniatura deste arquivo chegou (veja pixmap() e falhou())
+    cor_mudou = Signal()
     cache_limpo = Signal()
+    _feita = Signal(str, object, object, object)
+    LIMITE_MEMORIA = 600            # miniaturas prontas na memória
 
     def __init__(self, cor_atual):
         super().__init__()
         self.cor_atual = cor_atual
         self.pool = QThreadPool()
         self.pool.setMaxThreadCount(max(1, min(3, (os.cpu_count() or 2) - 1)))
-        self._sinais = SinaisMiniatura()
-        self._sinais.pronta.connect(self._chegou)
+        self._feita.connect(self._chegou)
         self._pendentes = set()
+        self._memoria = OrderedDict()    # caminho -> (assinatura, QPixmap ou None)
+        self._infos = {}
 
-    def _nome_cache(self, caminho, st):
+    @staticmethod
+    def _nome_cache(caminho, st, versao="v3"):
+        chave = f"{caminho}|{st.st_mtime_ns}|{st.st_size}|{TAM_MINIATURA}|{versao}"
+        return os.path.join(pasta_dados("miniaturas"), hashlib.sha1(chave.encode("utf-8", "ignore")).hexdigest() + ".png")
+
+    def _nome_antigo(self, caminho, st):
+        """Miniatura da versão 1.10 ou anterior (já colorida): dá para aproveitar."""
         chave = f"{caminho}|{st.st_mtime_ns}|{st.st_size}|{self.cor_atual().name()}|{TAM_MINIATURA}|v2"
         return os.path.join(pasta_dados("miniaturas"), hashlib.sha1(chave.encode("utf-8", "ignore")).hexdigest() + ".png")
 
-    def caminho_cache(self, caminho):
-        try:
-            st = os.stat(caminho)
-        except OSError:
-            return None
-        return self._nome_cache(caminho, st)
+    def _assinatura(self, st):
+        return (st.st_mtime_ns, st.st_size, self.cor_atual().name())
 
     def levar_cache(self, antigo, novo, copiar=False):
         """Arquivo renomeado, movido ou copiado: a miniatura vai junto (não precisa gerar de novo)."""
@@ -2222,28 +2932,111 @@ class Miniaturas(QObject):
         except Exception as ex:   # sem miniatura no cache ela só é gerada de novo
             _registrar_erro(f"levar cache {antigo} -> {novo}: {ex!r}")
 
-    def pedir(self, caminho):
-        """Devolve o PNG se já existe ("" se não dá para ler); senão manda fazer e devolve None."""
-        destino = self.caminho_cache(caminho)
-        if destino is None:
-            return ""
-        if os.path.isfile(destino):
-            return destino
+    def pixmap(self, caminho):
+        """A miniatura, se já estiver na memória (sem ir ao disco)."""
+        e = self._memoria.get(caminho)
+        if e is None:
+            return None
+        self._memoria.move_to_end(caminho)
+        return e[1]
+
+    def falhou(self, caminho):
+        e = self._memoria.get(caminho)
+        return e is not None and e[1] is None
+
+    def pedir(self, caminho, prioridade=0):
+        """True se a miniatura (ou a falha) já está na memória; senão busca em segundo plano e avisa por `pronta`."""
+        try:
+            st = os.stat(caminho)
+        except OSError:
+            self._memoria[caminho] = (None, None)
+            return True
+        assinatura = self._assinatura(st)
+        e = self._memoria.get(caminho)
+        if e is not None and e[0] == assinatura:
+            return True
         if caminho not in self._pendentes:
             self._pendentes.add(caminho)
             cor = tuple(self.cor_atual().getRgbF()[:3])
-            self.pool.start(TrabalhoMiniatura(caminho, destino, cor, self._sinais))
-        return None
+            destino, antigo = self._nome_cache(caminho, st), self._nome_antigo(caminho, st)
+            self.pool.start(lambda: self._fazer(caminho, destino, antigo, cor, assinatura), prioridade)
+        return False
+
+    def _fazer(self, caminho, destino, antigo, cor, assinatura):
+        """Em segundo plano: lê do disco, aproveita a antiga ou desenha; depois aplica a cor."""
+        img = info = None
+        try:
+            base = os.path.splitext(destino)[0]
+            cinza = self._ler_cinza(destino)
+            if cinza is None and os.path.isfile(antigo):
+                cinza = self._descolorir(antigo, cor)
+                if cinza is not None:
+                    self._gravar_cinza(cinza, destino)
+                    velho = os.path.splitext(antigo)[0] + ".json"
+                    if os.path.isfile(velho):
+                        os.replace(velho, base + ".json")
+                    os.remove(antigo)
+            if cinza is None:
+                tris = carregar_para_miniatura(caminho)
+                cinza = miniatura(tris, TAM_MINIATURA)
+                self._gravar_cinza(cinza, destino)
+                pts = tris.reshape(-1, 3)
+                with open(base + ".json", "w", encoding="utf-8") as f:
+                    json.dump({"dim": [float(x) for x in (pts.max(0) - pts.min(0))], "tri": int(len(tris))}, f)
+            try:
+                with open(base + ".json", encoding="utf-8") as f:
+                    info = json.load(f)
+            except (OSError, ValueError):
+                pass
+            rgba = tingir(cinza, cor)
+            h, w = rgba.shape[:2]
+            img = QImage(rgba.data, w, h, 4 * w, QImage.Format.Format_RGBA8888).convertToFormat(
+                QImage.Format.Format_ARGB32_Premultiplied)
+        except Exception:
+            img = None
+        try:
+            self._feita.emit(caminho, img, info, assinatura)
+        except RuntimeError:
+            pass
+
+    @staticmethod
+    def _ler_cinza(png):
+        if not os.path.isfile(png):
+            return None
+        q = QImage(png)
+        if q.isNull():
+            return None
+        q = q.convertToFormat(QImage.Format.Format_RGBA8888)
+        a = np.frombuffer(q.constBits(), np.uint8).reshape(q.height(), q.bytesPerLine())[:, :4 * q.width()]
+        return a.reshape(q.height(), q.width(), 4)[..., [0, 3]].copy()
+
+    @staticmethod
+    def _gravar_cinza(cinza, destino):
+        rgba = np.dstack([cinza[..., 0]] * 3 + [cinza[..., 1]])
+        rgba = np.ascontiguousarray(rgba)
+        h, w = rgba.shape[:2]
+        QImage(rgba.data, w, h, 4 * w, QImage.Format.Format_RGBA8888).copy().save(destino, "PNG")
+
+    @staticmethod
+    def _descolorir(png, cor):
+        q = QImage(png)
+        if q.isNull():
+            return None
+        q = q.convertToFormat(QImage.Format.Format_RGBA8888)
+        a = np.frombuffer(q.constBits(), np.uint8).reshape(q.height(), q.width(), 4)
+        k = int(np.argmin([c if c > 0.15 else 9 for c in cor]))   # canal que menos estoura na luz forte
+        if cor[k] <= 0.15:
+            return None
+        luz = np.clip(a[..., k].astype(np.float32) / (cor[k] * BRILHO_MINIATURA), 0, 255)
+        return np.dstack([luz.astype(np.uint8), a[..., 3]])
 
     def info(self, caminho):
-        destino = self.caminho_cache(caminho)
-        if destino is None:
-            return None
-        try:
-            with open(os.path.splitext(destino)[0] + ".json", encoding="utf-8") as f:
-                return json.load(f)
-        except (OSError, ValueError):
-            return None
+        return self._infos.get(caminho)
+
+    def recolorir(self):
+        """A cor dos modelos mudou: as miniaturas voltam na cor nova."""
+        self._memoria.clear()
+        self.cor_mudou.emit()
 
     def parar(self):
         self.pool.clear()
@@ -2265,6 +3058,7 @@ class Miniaturas(QObject):
     def limpar_cache(self):
         self.parar()
         self.pool.waitForDone(3000)
+        self._memoria.clear()
         pasta = pasta_dados("miniaturas")
         for e in os.scandir(pasta):
             try:
@@ -2274,15 +3068,29 @@ class Miniaturas(QObject):
                 pass
         self.cache_limpo.emit()
 
-    def _chegou(self, caminho, png):
+    def _chegou(self, caminho, img, info, assinatura):
         self._pendentes.discard(caminho)
-        self.pronta.emit(caminho, png)
+        if assinatura[2] != self.cor_atual().name():   # a cor mudou enquanto esta era feita
+            self.pedir(caminho, 5)
+            return
+        self._memoria[caminho] = (assinatura, QPixmap.fromImage(img) if img is not None else None)
+        self._memoria.move_to_end(caminho)
+        if info:
+            self._infos[caminho] = info
+        while len(self._memoria) > self.LIMITE_MEMORIA:
+            self._memoria.popitem(last=False)
+        self.pronta.emit(caminho)
 
 
 class Pastas(QObject):
     """Lista de pastas da biblioteca (salva nas configurações)."""
     mudaram = Signal()
     arquivos_mudaram = Signal()   # algo foi copiado, movido, renomeado ou excluído
+    @property
+    def resumo(self):
+        if getattr(self, "_resumo", None) is None:
+            self._resumo = ResumoPastas()
+        return self._resumo
 
     def __init__(self, cfg):
         super().__init__()
@@ -2369,7 +3177,7 @@ def _icone_texto(texto, cor="#5a5f66"):
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor("#22252a"))
+    p.setBrush(QColor(128, 134, 140, 38))
     m = TAM_MINIATURA // 16
     p.drawRoundedRect(m, m, TAM_MINIATURA - 2 * m, TAM_MINIATURA - 2 * m, m * 2, m * 2)
     p.setPen(QColor(cor))
@@ -2379,6 +3187,13 @@ def _icone_texto(texto, cor="#5a5f66"):
     p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, texto)
     p.end()
     return QIcon(pm)
+
+
+def icone_miniatura(pm):
+    """Ícone que não muda de cor quando o item é selecionado."""
+    ic = QIcon(pm)
+    ic.addPixmap(pm, QIcon.Mode.Selected)
+    return ic
 
 
 def pixmap_pasta(pngs, tam=TAM_MINIATURA):
@@ -2422,8 +3237,8 @@ def pixmap_pasta(pngs, tam=TAM_MINIATURA):
     for i, cel in enumerate(celulas):
         p.setBrush(QColor("#17191c"))
         p.drawRoundedRect(cel, raio * 0.6, raio * 0.6)
-        if i < len(pngs) and pngs[i]:
-            img = QPixmap(pngs[i])
+        if i < len(pngs) and pngs[i] is not None:
+            img = pngs[i]
             if not img.isNull():
                 img = img.scaled(int(cel.width()), int(cel.height()), Qt.AspectRatioMode.KeepAspectRatio,
                                  Qt.TransformationMode.SmoothTransformation)
@@ -2780,6 +3595,28 @@ class NavegadorPastas:
         self._timer_busca.setSingleShot(True)
         self._timer_busca.setInterval(300)
         self._timer_busca.timeout.connect(self.carregar)
+        self._busca_n = 0
+        self._icone_pasta = icone_miniatura(pixmap_pasta([]))
+        self._timer_visiveis = QTimer()
+        self._timer_visiveis.setSingleShot(True)
+        self._timer_visiveis.setInterval(25)
+        self._timer_visiveis.timeout.connect(self._pedir_visiveis)
+        self._pastas_sujas = set()
+        self._timer_pastas = QTimer()
+        self._timer_pastas.setSingleShot(True)
+        self._timer_pastas.setInterval(60)
+        self._timer_pastas.timeout.connect(self._pintar_sujas)
+        self._timer_status = QTimer()
+        self._timer_status.setSingleShot(True)
+        self._timer_status.setInterval(80)
+        self._timer_status.timeout.connect(self._itens_mudaram)
+        self.lista.verticalScrollBar().valueChanged.connect(lambda _v: self._timer_visiveis.start())
+        self.lista.verticalScrollBar().rangeChanged.connect(lambda *_: self._timer_visiveis.start())
+        self.mini.cor_mudou.connect(self._cor_mudou)
+        self.pastas.resumo.pronto.connect(self._resumo_chegou)
+
+    def _itens_mudaram(self):
+        """Alguma pasta sem modelos saiu da lista (a biblioteca atualiza o rodapé)."""
 
     # --- onde estou ---
     def raizes(self):
@@ -2830,6 +3667,8 @@ class NavegadorPastas:
 
     def _filtro_voltar(self, obj, ev):
         tipo = ev.type()
+        if tipo in (QEvent.Type.Show, QEvent.Type.Resize) and hasattr(self, "_timer_visiveis"):
+            self._timer_visiveis.start()
         if tipo == QEvent.Type.KeyPress and ev.key() == Qt.Key.Key_Backspace and not self._em_busca:
             self.voltar()
             return True
@@ -2842,29 +3681,55 @@ class NavegadorPastas:
         self.b_voltar.setEnabled(self.pode_voltar() and not self._em_busca)
 
     # --- preencher a lista ---
+    def _texto_pasta(self, pasta, nome=None):
+        r = self.pastas.resumo.dados.get(pasta)
+        nome = nome or os.path.basename(pasta.rstrip(chr(92) + '/')) or pasta
+        return f"{nome}\n{T('Modelos: {n}', n=num(r[0], 0) if r else '…')}"
+
     def _adicionar_pasta(self, pasta, nome=None):
-        qtd, exemplos, _total, _subs = resumo_da_pasta(pasta, 2000)
-        if qtd == 0 and not _so_pastas_vazias(pasta):   # pasta sem modelos (mas com outros arquivos): esconde
+        r = self.pastas.resumo.pedir(pasta)     # conta em segundo plano; a pasta já aparece
+        if r is not None and r[4]:              # pasta sem modelos (mas com outros arquivos): esconde
             return None
-        texto = f"{nome or os.path.basename(pasta.rstrip(chr(92) + '/')) or pasta}\n{T('Modelos: {n}', n=num(qtd, 0))}"
-        it = QListWidgetItem(texto)
+        it = QListWidgetItem(self._icone_pasta, self._texto_pasta(pasta, nome))
         it.setData(Qt.ItemDataRole.UserRole, pasta)
         it.setData(PAPEL_TIPO, "pasta")
         it.setToolTip(pasta)
         self.lista.addItem(it)
-        self.pastas_itens[pasta] = (it, exemplos)
-        for ex in exemplos:
-            self.mini.pedir(ex)
-        self._pintar_pasta(pasta)
+        self.pastas_itens[pasta] = (it, r[1] if r else [])
         return it
+
+    def _resumo_chegou(self, pasta):
+        e = self.pastas_itens.get(pasta)
+        if e is None:
+            return
+        it, r = e[0], self.pastas.resumo.dados[pasta]
+        try:
+            if r[4]:
+                self.pastas_itens.pop(pasta, None)
+                self.lista.takeItem(self.lista.row(it))
+                self._timer_status.start()
+                return
+            it.setText(self._texto_pasta(pasta))
+        except RuntimeError:
+            self.pastas_itens.pop(pasta, None)
+            return
+        self.pastas_itens[pasta] = (it, r[1])
+        self._timer_visiveis.start()
 
     def _pintar_pasta(self, pasta):
         it, exemplos = self.pastas_itens[pasta]
-        pngs = []
-        for ex in exemplos:
-            png = self.mini.caminho_cache(ex)
-            pngs.append(png if png and os.path.isfile(png) else None)
-        it.setIcon(QIcon(pixmap_pasta(pngs)))
+        it.setIcon(icone_miniatura(pixmap_pasta([self.mini.pixmap(ex) for ex in exemplos])))
+
+    def _pintar_sujas(self):
+        lote = [self._pastas_sujas.pop() for _ in range(min(6, len(self._pastas_sujas)))]
+        for pasta in lote:
+            if pasta in self.pastas_itens:
+                try:
+                    self._pintar_pasta(pasta)
+                except RuntimeError:
+                    self.pastas_itens.pop(pasta, None)
+        if self._pastas_sujas:
+            self._timer_pastas.start()
 
     def _adicionar_modelo(self, caminho):
         it = QListWidgetItem(self._icone_espera, os.path.basename(caminho))
@@ -2873,17 +3738,76 @@ class NavegadorPastas:
         it.setToolTip(caminho)
         self.lista.addItem(it)
         self.itens[caminho] = it
-        png = self.mini.pedir(caminho)
-        if png == "":
-            it.setIcon(self._icone_erro)
-        elif png:
-            it.setIcon(QIcon(png))
+
+    def _linhas_visiveis(self):
+        """(primeira, última) linha da lista que aparece na tela, com uma folga."""
+        n = self.lista.count()
+        area = self.lista.viewport().rect()
+        if n == 0 or not self.lista.isVisible() or area.height() < 10:
+            return 0, -1
+        a, b = 0, n                     # busca binária: os itens estão em ordem de cima para baixo
+        while a < b:
+            m = (a + b) // 2
+            if self.lista.visualItemRect(self.lista.item(m)).bottom() < 0:
+                a = m + 1
+            else:
+                b = m
+        primeira, b = a, n
+        while a < b:
+            m = (a + b) // 2
+            if self.lista.visualItemRect(self.lista.item(m)).top() <= area.bottom():
+                a = m + 1
+            else:
+                b = m
+        folga = max(4, a - primeira)
+        return max(0, primeira - folga // 2), min(n, a + folga) - 1
+
+    def _pedir_visiveis(self):
+        """Busca as miniaturas do que está na tela (e um pouco em volta), nunca da pasta inteira."""
+        primeira, ultima = self._linhas_visiveis()
+        self._vez = getattr(self, "_vez", 0) + 1     # os pedidos mais novos passam na frente
+        for i in range(primeira, ultima + 1):
+            it = self.lista.item(i)
+            caminho = it.data(Qt.ItemDataRole.UserRole)
+            if it.data(PAPEL_TIPO) == "pasta":
+                e = self.pastas_itens.get(caminho)
+                if e is None:
+                    continue
+                faltam = [ex for ex in e[1] if not self.mini.pedir(ex, self._vez)]
+                if e[1] and len(faltam) < len(e[1]):
+                    self._pastas_sujas.add(caminho)
+                    self._timer_pastas.start()
+            elif self.mini.pedir(caminho, self._vez):
+                self._por_icone(it, caminho)
+        # quem ficou longe devolve a imagem (a memória não cresce com a pasta)
+        for caminho in [c for c in getattr(self, "_com_icone", ())]:
+            it = self.itens.get(caminho)
+            if it is None:
+                self._com_icone.discard(caminho)
+                continue
+            linha = self.lista.row(it)
+            if linha < primeira - 300 or linha > ultima + 300:
+                it.setIcon(self._icone_espera)
+                self._com_icone.discard(caminho)
+
+    def _por_icone(self, it, caminho):
+        pm = self.mini.pixmap(caminho)
+        it.setIcon(icone_miniatura(pm) if pm is not None else self._icone_erro)
+        if not hasattr(self, "_com_icone"):
+            self._com_icone = set()
+        self._com_icone.add(caminho)
+
+    def _cor_mudou(self):
+        self._timer_visiveis.start()
 
     def _preencher(self):
         """Monta a lista; devolve a quantidade de modelos mostrados."""
         self.lista.clear()
         self.itens = {}
         self.pastas_itens = {}
+        self._com_icone = set()
+        self._busca_n += 1
+        self._timer_visiveis.start()
         termo = self.busca.text().strip().lower()
         self._em_busca = bool(termo)
         if self.atual is not None and not os.path.isdir(self.atual):
@@ -2901,17 +3825,20 @@ class NavegadorPastas:
                         self._adicionar_modelo(c)
                         n += 1
                 return n
-            if termo:   # busca: procura em todas as subpastas e mostra só os modelos achados
-                base = [self.atual] if self.atual else self.raizes()
-                n = 0
-                for b in base:
-                    for c in modelos_dentro(b, self.MAX_ARQUIVOS * 4):
-                        if termo in os.path.basename(c).lower():
-                            self._adicionar_modelo(c)
-                            n += 1
-                            if n >= self.MAX_ARQUIVOS:
-                                return n
-                return n
+            if termo:   # busca: procura nas subpastas em segundo plano e mostra os modelos achados
+                base, vez = [self.atual] if self.atual else self.raizes(), self._busca_n
+
+                def procurar():
+                    achados = []
+                    for b in base:
+                        for c in modelos_dentro(b, self.MAX_ARQUIVOS * 4):
+                            if termo in os.path.basename(c).lower():
+                                achados.append(c)
+                                if len(achados) >= self.MAX_ARQUIVOS:
+                                    return achados
+                    return achados
+                self.pastas.resumo.trabalhos.fazer(procurar, lambda r, _e: self._busca_chegou(vez, r or []), 9)
+                return 0
             if self.atual is None:   # "Todas as pastas": cada pasta da biblioteca vira um item
                 for r in self.raizes():
                     if os.path.isdir(r):
@@ -2951,20 +3878,30 @@ class NavegadorPastas:
         return (sorted(subpastas, key=chave_pasta, reverse=decrescente),
                 sorted(modelos, key=chave_modelo, reverse=decrescente))
 
-    def _miniatura_chegou(self, caminho, png):
+    def _busca_chegou(self, vez, achados):
+        if vez != self._busca_n:      # a pessoa já mudou a busca ou de pasta
+            return
+        for c in achados:
+            self._adicionar_modelo(c)
+        self._mostrar_quantidade(len(achados))
+        self._timer_visiveis.start()
+        self._timer_status.start()
+
+    def _mostrar_quantidade(self, n):
+        self.lb_qtd.setText(T("Modelos: {n}", n=num(n, 0)))
+
+    def _miniatura_chegou(self, caminho):
         # a miniatura pode chegar depois que a lista foi trocada ou esvaziada: aí o item já não existe
         it = self.itens.get(caminho)
         if it is not None:
             try:
-                it.setIcon(QIcon(png) if png else self._icone_erro)
+                self._por_icone(it, caminho)
             except RuntimeError:
                 self.itens.pop(caminho, None)
-        for pasta, (_it, exemplos) in list(self.pastas_itens.items()):
+        for pasta, (_it, exemplos) in self.pastas_itens.items():
             if caminho in exemplos:
-                try:
-                    self._pintar_pasta(pasta)
-                except RuntimeError:
-                    self.pastas_itens.pop(pasta, None)
+                self._pastas_sujas.add(pasta)
+                self._timer_pastas.start()
 
     def _duplo_clique(self, it):
         tipo = it.data(PAPEL_TIPO)
@@ -3279,7 +4216,7 @@ class DelegadoNome(QStyledItemDelegate):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(20, 22, 24, 215))
         painter.drawRoundedRect(caixa, 4, 4)
-        painter.setPen(QColor("#b8bdc3"))
+        painter.setPen(QColor("#d3d7db"))
         painter.drawText(caixa, Qt.AlignmentFlag.AlignCenter, ext)
         painter.restore()
 
@@ -3313,6 +4250,10 @@ class GradeArquivos(QListWidget):
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.setDropIndicatorShown(False)
 
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.painel._timer_visiveis.start()
+
     # --- os cartões ocupam toda a largura (como no Explorer) ---
     def definir_grade(self, base):
         self._grade_base = base
@@ -3325,7 +4266,9 @@ class GradeArquivos(QListWidget):
         base = self._grade_base
         if base is None:
             return
-        largura = self.viewport().width() - 2
+        # o Qt sempre reserva o lugar da barra de rolagem: conta com ele, senão a última coluna não cabe
+        barra = self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent, None, self)
+        largura = self.maximumViewportSize().width() - barra - 2 * self.frameWidth() - 2
         colunas = max(1, largura // base.width())
         novo = QSize(max(base.width(), largura // colunas), base.height())
         if novo != self.gridSize():
@@ -3334,6 +4277,8 @@ class GradeArquivos(QListWidget):
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self._ajustar_grade()
+        if hasattr(self.painel, "_timer_visiveis"):
+            self.painel._timer_visiveis.start()
 
     # --- arrastar daqui ---
     def mimeTypes(self):
@@ -3387,7 +4332,7 @@ class GradeArquivos(QListWidget):
 
     @staticmethod
     def _mover(e):
-        if isinstance(e.source(), GradeArquivos):          # de dentro do MeshDeck: move (Ctrl copia)
+        if isinstance(e.source(), (GradeArquivos, ArvorePastas)):          # de dentro do MeshDeck: move (Ctrl copia)
             return not (e.modifiers() & Qt.KeyboardModifier.ControlModifier)
         return bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)   # do Explorer: copia (Shift move)
 
@@ -3458,6 +4403,93 @@ class GradeArquivos(QListWidget):
         QTimer.singleShot(50, lambda: bib.transferir(caminhos, pasta, mover))
 
 
+class ArvorePastas(QTreeWidget):
+    """Árvore de pastas da esquerda: as pastas de dentro também podem ser arrastadas."""
+
+    def __init__(self, e_raiz):
+        super().__init__()
+        self._e_raiz = e_raiz
+        self.setDragEnabled(True)
+
+    def startDrag(self, _acoes):
+        it = self.currentItem()
+        caminho = it.data(0, Qt.ItemDataRole.UserRole) if it else None
+        if not caminho or self._e_raiz(caminho):
+            return
+        md = QMimeData()
+        md.setUrls([QUrl.fromLocalFile(caminho)])
+        drag = QDrag(self)
+        drag.setMimeData(md)
+        drag.setPixmap(pixmap_pasta([], 64))
+        drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction, Qt.DropAction.MoveAction)
+
+
+class SoltarEmPastas(QObject):
+    """Deixa soltar arquivos e pastas em cima da árvore, dos Favoritos e das abas."""
+
+    def __init__(self, area, achar, bib, marcar=None, ao_parar=None):
+        super().__init__(area)
+        self.area, self.achar, self.bib, self.marcar, self.ao_parar = area, achar, bib, marcar, ao_parar
+        self._pos = None
+        self._alvo_parado = object()
+        self._parado = QTimer(self)       # parar em cima abre a pasta da árvore ou troca de aba
+        self._parado.setSingleShot(True)
+        self._parado.setInterval(650)
+        self._parado.timeout.connect(lambda: self.ao_parar and self._pos is not None and self.ao_parar(self._pos))
+        area.setAcceptDrops(True)
+        area.installEventFilter(self)
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
+            caminhos = GradeArquivos._caminhos(ev)
+            if not caminhos:
+                return False
+            self._pos = ev.position().toPoint()
+            pasta = self.achar(self._pos)
+            if pasta != self._alvo_parado:
+                self._alvo_parado = pasta
+                self._parado.start()
+            mover = GradeArquivos._mover(ev)
+            if GradeArquivos._pode(caminhos, pasta, mover):
+                ev.setDropAction(Qt.DropAction.MoveAction if mover else Qt.DropAction.CopyAction)
+                ev.accept()
+                if self.marcar:
+                    self.marcar(self._pos)
+                texto = T("Mover para “{p}”", p=nome_do_item(pasta)) if mover else T("Copiar para “{p}”", p=nome_do_item(pasta))
+                QToolTip.showText(self.area.mapToGlobal(self._pos) + QPoint(18, 18), texto, self.area)
+            elif t == QEvent.Type.DragEnter:
+                ev.setDropAction(Qt.DropAction.CopyAction)   # entra, mas só solta onde pode
+                ev.accept()
+            else:
+                self._limpar()
+                ev.ignore()
+            return True
+        if t == QEvent.Type.DragLeave:
+            self._limpar()
+            self._parado.stop()
+            self._alvo_parado = object()
+            return True
+        if t == QEvent.Type.Drop:
+            caminhos, pasta = GradeArquivos._caminhos(ev), self.achar(ev.position().toPoint())
+            mover = GradeArquivos._mover(ev)
+            self._limpar()
+            self._parado.stop()
+            if not GradeArquivos._pode(caminhos, pasta, mover):
+                ev.ignore()
+                return True
+            ev.setDropAction(Qt.DropAction.CopyAction)
+            ev.accept()
+            QTimer.singleShot(50, lambda: self.bib.transferir(caminhos, pasta, mover))
+            return True
+        return False
+
+    def _limpar(self):
+        QToolTip.hideText()
+        if self.marcar:
+            self.marcar(None)
+
+
 NUMEROS_PAINEL = "①②③④"
 
 
@@ -3517,7 +4549,7 @@ class PainelArquivos(QFrame, NavegadorPastas):
         self.abas.setExpanding(False)
         self.abas.setDocumentMode(True)
         self.abas.setDrawBase(False)
-        self.abas.setElideMode(Qt.TextElideMode.ElideRight)
+        self.abas.setElideMode(Qt.TextElideMode.ElideNone)
         self.abas.setUsesScrollButtons(True)
         self.abas.currentChanged.connect(self._aba_mudou)
         self.abas.tabCloseRequested.connect(self.fechar_aba)
@@ -3556,8 +4588,7 @@ class PainelArquivos(QFrame, NavegadorPastas):
         le = QHBoxLayout(endereco)
         le.setContentsMargins(10, 0, 10, 0)
         le.setSpacing(8)
-        ic = QLabel()
-        ic.setPixmap(icone_mesa("pasta").pixmap(16, 16))
+        ic = rotulo_icone("pasta", 16)
         le.addWidget(ic)
         self.lb_caminho = QLabel("")
         self.lb_caminho.setTextFormat(Qt.TextFormat.RichText)
@@ -3583,7 +4614,7 @@ class PainelArquivos(QFrame, NavegadorPastas):
         vazio = QLabel(T("Nenhuma pasta na biblioteca.\nUse “Adicionar pasta…” para começar."))
         vazio.setAlignment(Qt.AlignmentFlag.AlignCenter)
         vazio.setWordWrap(True)
-        vazio.setStyleSheet("color: #8a8f96; font-size: 15px;")
+        vazio.setObjectName("nota")
         self.pilha.addWidget(vazio)
         self.lista = GradeArquivos(self)
         self.delegado = DelegadoNome(self.lista)
@@ -3632,8 +4663,24 @@ class PainelArquivos(QFrame, NavegadorPastas):
         self._ligar_atalhos_voltar()
         for w in (self.busca, self.abas):
             w.installEventFilter(self)
+        SoltarEmPastas(self.abas, self._pasta_da_aba, self.bib, None,
+                       lambda pos: self.abas.tabAt(pos) >= 0 and self.abas.setCurrentIndex(self.abas.tabAt(pos)))
         self.mini.pronta.connect(self._miniatura_chegou)
         self._aplicar_visual(salvar=False)
+
+    def _pasta_da_aba(self, pos):
+        i = self.abas.tabAt(pos)
+        est = self._estado_aba(i) if i >= 0 else None
+        return est["atual"] if est and not est.get("especial") else None
+
+    def _itens_mudaram(self):
+        if self is self.bib.ativo:
+            self.bib._atualizar_status()
+        self._marcar_itens()
+
+    def _mostrar_quantidade(self, n):
+        extra = " " + T("(limite de {n})", n=num(self.MAX_ARQUIVOS, 0)) if n >= self.MAX_ARQUIVOS else ""
+        self.lb_qtd.setText(T("Modelos: {n}", n=num(n, 0)) + extra)
 
     # ---- visual ----
     def _aplicar_visual(self, salvar=True):
@@ -3643,6 +4690,10 @@ class PainelArquivos(QFrame, NavegadorPastas):
         self.lista.setMovement(QListView.Movement.Static)
         self.lista.setResizeMode(QListView.ResizeMode.Adjust)
         self.lista.setUniformItemSizes(True)
+        # o Qt desliga o arrastar quando os itens ficam parados na grade (Static): liga de novo
+        self.lista.setDragEnabled(True)
+        self.lista.setAcceptDrops(True)
+        self.lista.viewport().setAcceptDrops(True)
         if lista:
             icone = max(24, tam // 3)
             self.lista.setWrapping(False)
@@ -3656,6 +4707,8 @@ class PainelArquivos(QFrame, NavegadorPastas):
             self.lista.setSpacing(0)
             self.lista.setIconSize(QSize(tam, tam))
             self.lista.definir_grade(QSize(max(tam + 40, 120), tam + (78 if tam >= 80 else 70)))
+        if hasattr(self, "_timer_visiveis"):
+            self._timer_visiveis.start()
         self.sl_tam.setToolTip(T("Tamanho das miniaturas (Ctrl + roda do mouse)") + f"  ·  {tam} px")
         if salvar:
             self.bib.salvar_estado_depois()
@@ -3757,7 +4810,8 @@ class PainelArquivos(QFrame, NavegadorPastas):
             self.abas.setTabText(i, T("Recentes"))
             self.abas.setTabToolTip(i, "")
         else:
-            self.abas.setTabText(i, nome_do_item(a) if a else T("Todas as pastas"))
+            nome = nome_do_item(a) if a else T("Todas as pastas")
+            self.abas.setTabText(i, nome if len(nome) <= 26 else nome[:24].rstrip() + "…")
             self.abas.setTabToolTip(i, a or "")
         if i == self.abas.currentIndex():
             self._atualizar_titulo()
@@ -4155,6 +5209,10 @@ def _icone_mesa(nome, cor="#e6e6e6"):
     elif nome == "exibir":
         for x, y in ((3, 3), (11, 3), (3, 11), (11, 11)):
             p.drawRoundedRect(QRectF(x, y, 6, 6), 1.2, 1.2)
+    elif nome == "salvar":
+        p.drawRoundedRect(QRectF(3, 3, 14, 14), 2, 2)
+        p.drawRect(QRectF(6.5, 3, 7, 4.5))
+        p.drawRect(QRectF(5.8, 11, 8.4, 6))
     elif nome == "detalhes":
         p.drawRoundedRect(QRectF(2.5, 3.5, 15, 13), 2, 2)
         linha(11.5, 3.5, 11.5, 16.5)
@@ -4233,12 +5291,57 @@ def _icone_mesa(nome, cor="#e6e6e6"):
     return pm
 
 
+_ICONES = {}      # nome -> QIcon do tema atual
+_NOMES_ICONES = {}   # cacheKey -> nome (para trocar todos quando o tema muda)
+
+
 def icone_mesa(nome):
-    ic = QIcon()
-    ic.addPixmap(_icone_mesa(nome), QIcon.Mode.Normal)
-    ic.addPixmap(_icone_mesa(nome, "#ffffff"), QIcon.Mode.Normal, QIcon.State.On)
-    ic.addPixmap(_icone_mesa(nome, "#5c6066"), QIcon.Mode.Disabled)
-    return ic
+    if nome not in _ICONES:
+        ic = QIcon()
+        ic.addPixmap(_icone_mesa(nome, Tema.cor("#e6e6e6")), QIcon.Mode.Normal)
+        ic.addPixmap(_icone_mesa(nome, "#ffffff" if not Tema.claro or nome in ICONES_FERRAMENTA else "#00776a"),
+                     QIcon.Mode.Normal, QIcon.State.On)
+        ic.addPixmap(_icone_mesa(nome, Tema.cor("#5c6066")), QIcon.Mode.Disabled)
+        _ICONES[nome] = ic
+        _NOMES_ICONES[ic.cacheKey()] = nome
+    return _ICONES[nome]
+
+
+ICONES_FERRAMENTA = {"mover", "girar", "escala", "medir", "face"}   # ligados ficam sobre o verde
+
+
+def renovar_icones():
+    """O tema mudou: redesenha os ícones de todos os botões, menus e pastas."""
+    _ICONES.clear()
+    for w in QApplication.allWidgets():
+        alvos = list(w.actions())
+        if isinstance(w, QAbstractButton):
+            alvos.append(w)
+        if isinstance(w, QTreeWidget):
+            it = QTreeWidgetItemIterator(w)
+            while it.value():
+                nome = _NOMES_ICONES.get(it.value().icon(0).cacheKey())
+                if nome:
+                    it.value().setIcon(0, icone_mesa(nome))
+                it += 1
+        for a in alvos:
+            nome = _NOMES_ICONES.get(a.icon().cacheKey())
+            if nome and nome.startswith("janelas_"):
+                a.setIcon(_icone_layout(int(nome[8:])))
+            elif nome:
+                a.setIcon(icone_mesa(nome))
+        nome = w.property("icone")
+        if isinstance(w, QLabel) and nome:
+            t = w.property("icone_tam")
+            w.setPixmap(icone_mesa(nome).pixmap(t, t))
+
+
+def rotulo_icone(nome, tam):
+    lb = QLabel()
+    lb.setProperty("icone", nome)
+    lb.setProperty("icone_tam", tam)
+    lb.setPixmap(icone_mesa(nome).pixmap(tam, tam))
+    return lb
 
 
 def _icone_layout(n):
@@ -4248,15 +5351,17 @@ def _icone_layout(n):
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.setPen(QPen(QColor("#e6e6e6"), 1.4))
-    p.setBrush(QColor(255, 255, 255, 40))
+    p.setPen(QPen(QColor(Tema.cor("#e6e6e6")), 1.4))
+    p.setBrush(QColor(20, 24, 28, 28) if Tema.claro else QColor(255, 255, 255, 40))
     partes = {1: [(0, 0, 1, 1)], 2: [(0, 0, .5, 1), (.5, 0, .5, 1)],
               3: [(0, 0, .5, 1), (.5, 0, .5, .5), (.5, .5, .5, .5)],
               4: [(0, 0, .5, .5), (.5, 0, .5, .5), (0, .5, .5, .5), (.5, .5, .5, .5)]}[n]
     for x, y, lw, lh in partes:
         p.drawRoundedRect(QRectF(1 + x * (w - 2) + 1, 1 + y * (h - 2) + 1, lw * (w - 2) - 2, lh * (h - 2) - 2), 2, 2)
     p.end()
-    return QIcon(pm)
+    ic = QIcon(pm)
+    _NOMES_ICONES[ic.cacheKey()] = f"janelas_{n}"
+    return ic
 
 
 class Biblioteca(QWidget):
@@ -4294,6 +5399,9 @@ class Biblioteca(QWidget):
         self._montar()
         self._restaurar_estado()
         self.mini.pronta.connect(self._miniatura_pronta)
+        self.mini.cor_mudou.connect(self._timer_detalhes.start)
+        self.pastas.resumo.pronto.connect(
+            lambda p: self._timer_detalhes.start() if p in getattr(self, "_detalhe_pastas", ()) else None)
         self.mini.cache_limpo.connect(self._cache_limpo)
         self.pastas.mudaram.connect(self._pastas_mudaram)
         QApplication.clipboard().dataChanged.connect(self._atualizar_botoes)
@@ -4356,7 +5464,7 @@ class Biblioteca(QWidget):
         lb = QLabel(T("Pastas da biblioteca").upper())
         lb.setObjectName("secao_nav")
         v.addWidget(lb)
-        self.arvore = QTreeWidget()
+        self.arvore = ArvorePastas(self.e_raiz)
         self.arvore.setObjectName("arvore_nav")
         self.arvore.setHeaderHidden(True)
         self.arvore.setFrameShape(QFrame.Shape.NoFrame)
@@ -4369,6 +5477,13 @@ class Biblioteca(QWidget):
         self.arvore.customContextMenuRequested.connect(self._menu_arvore)
         self.arvore.viewport().installEventFilter(self)
         v.addWidget(self.arvore, 1)
+        self._marcado = None
+        SoltarEmPastas(self.arvore.viewport(), self._pasta_na_arvore, self,
+                       lambda pos: self._marcar_alvo(self.arvore.itemAt(pos) if pos is not None else None),
+                       lambda pos: (it := self.arvore.itemAt(pos)) is not None and it.setExpanded(True))
+        SoltarEmPastas(self.lista_favoritos.viewport(),
+                       lambda pos: (it := self.lista_favoritos.itemAt(pos)) and it.data(Qt.ItemDataRole.UserRole), self,
+                       lambda pos: self._marcar_alvo(self.lista_favoritos.itemAt(pos) if pos is not None else None))
         self.lb_dica_pastas = QLabel(T("Ctrl + clique: abre na próxima janela"))
         self.lb_dica_pastas.setObjectName("fraco")
         self.lb_dica_pastas.setWordWrap(True)
@@ -4563,7 +5678,22 @@ class Biblioteca(QWidget):
         self.det_img.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.det_img.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.det_img.setObjectName("previa")
-        v.addWidget(self.det_img)
+        self.det_3d = PreviaGirando(self.mini.cor_atual)
+        self.det_3d.setToolTip(T("Arraste para girar  ·  Roda: zoom  ·  Dois cliques: abrir"))
+        self.det_3d.abrir.connect(lambda: self._acao_detalhe(1))
+        self.pilha_previa = QStackedWidget()
+        self.pilha_previa.addWidget(self.det_img)
+        self.pilha_previa.addWidget(self.det_3d)
+        self.pilha_previa.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.pilha_previa.setFixedHeight(240)
+        v.addWidget(self.pilha_previa)
+        self._previa_de = None          # (caminho, data do arquivo) que está girando
+        self._previa_cor = None
+        self._trabalho_previa = Trabalhos(1)
+        self._timer_previa = QTimer(self)
+        self._timer_previa.setSingleShot(True)
+        self._timer_previa.setInterval(220)
+        self._timer_previa.timeout.connect(self._carregar_previa)
         self.det_nome = QLabel("")
         self.det_nome.setObjectName("nome")
         self.det_nome.setWordWrap(True)
@@ -4811,6 +5941,47 @@ class Biblioteca(QWidget):
         self.definir_janelas(n, salvar=False)
 
     # ================= pastas cadastradas =================
+    def _pasta_na_arvore(self, pos):
+        it = self.arvore.itemAt(pos)
+        return it.data(0, Qt.ItemDataRole.UserRole) if it is not None else None
+
+    def _marcar_alvo(self, it):
+        """Pinta a pasta (da árvore ou dos Favoritos) onde o arquivo vai cair."""
+        if it is self._marcado:
+            return
+        for quem, cor in ((self._marcado, QBrush()), (it, QBrush(QColor(0, 174, 155, 90)))):
+            if quem is not None:
+                try:
+                    quem.setBackground(0, cor) if isinstance(quem, QTreeWidgetItem) else quem.setBackground(cor)
+                except RuntimeError:
+                    pass
+        self._marcado = it
+
+    def _preencher_pastas_mantendo(self):
+        """Refaz a árvore depois de mexer nos arquivos, deixando abertas as pastas que estavam abertas."""
+        abertas = set()
+
+        def anotar(it):
+            if it.isExpanded() and it.data(0, Qt.ItemDataRole.UserRole):
+                abertas.add(_norm(it.data(0, Qt.ItemDataRole.UserRole)))
+                for k in range(it.childCount()):
+                    anotar(it.child(k))
+
+        def abrir(it):
+            c = it.data(0, Qt.ItemDataRole.UserRole)
+            if c and _norm(c) in abertas:
+                it.setExpanded(True)
+                for k in range(it.childCount()):
+                    abrir(it.child(k))
+        for i in range(self.arvore.topLevelItemCount()):
+            anotar(self.arvore.topLevelItem(i))
+        rolagem = self.arvore.verticalScrollBar().value()
+        self._marcado = None
+        self._preencher_pastas()
+        for i in range(self.arvore.topLevelItemCount()):
+            abrir(self.arvore.topLevelItem(i))
+        self.arvore.verticalScrollBar().setValue(rolagem)
+
     def e_raiz(self, caminho):
         return bool(caminho) and any(mesmo_caminho(caminho, r) for r in self.pastas.lista)
 
@@ -5122,10 +6293,57 @@ class Biblioteca(QWidget):
     def _detalhes_redimensionado(self, *_):
         if self.det.isVisible():
             self.pastas.cfg.setValue("biblioteca_detalhes_largura", self.det.width())
+            self.pilha_previa.setFixedHeight(max(200, min(self.det.width() - 50, 520)))
             self._timer_detalhes.start()   # refaz a prévia no tamanho novo
 
+    PREVIA_MAX = 150 * 1024 * 1024      # arquivo maior que isso fica só com a miniatura
+
+    def _pedir_previa(self, caminho):
+        """Mostra a miniatura parada e, logo depois, o modelo girando."""
+        try:
+            st = os.stat(caminho)
+        except OSError:
+            st = None
+        chave = (caminho, st.st_mtime_ns) if st is not None else None
+        if chave is not None and chave == self._previa_de:
+            self.pilha_previa.setCurrentWidget(self.det_3d)
+            self.det_3d.update()
+            return
+        self.pilha_previa.setCurrentWidget(self.det_img)
+        self._previa_quer = chave
+        if chave is not None and st.st_size <= self.PREVIA_MAX and self.pastas.cfg.value("previa_girando", True, type=bool):
+            self._timer_previa.start()
+
+    def _sem_previa(self):
+        self._previa_quer = None
+        self._timer_previa.stop()
+        self.pilha_previa.setCurrentWidget(self.det_img)
+
+    def _carregar_previa(self):
+        chave = getattr(self, "_previa_quer", None)
+        if chave is None or not self.det.isVisible():
+            return
+
+        def ler():
+            if self._previa_quer != chave:      # a pessoa já escolheu outro
+                return None
+            t = carregar_para_miniatura(chave[0])
+            pts = t.reshape(-1, 3)
+            t = t - (pts.min(0) + pts.max(0)) / 2
+            n = normais_suaves(t, calcular_normais(t)) if len(t) <= 150_000 else np.repeat(calcular_normais(t), 3, axis=0)
+            return t.reshape(-1, 3), n, float(np.linalg.norm(t.reshape(-1, 3)[::max(1, len(t) // 50000)], axis=1).max())
+
+        def chegou(r, _erro):
+            if r is None or self._previa_quer != chave:
+                return
+            self._previa_de = chave
+            self.det_3d.mostrar(*r)
+            self.pilha_previa.setCurrentWidget(self.det_3d)
+        self._trabalho_previa.pool.clear()
+        self._trabalho_previa.fazer(ler, chegou)
+
     def _tam_previa(self):
-        return max(160, min(self.det.width() - 40, 560))
+        return max(160, min(self.det.width() - 40, self.pilha_previa.height() - 16))
 
     def _pastas_mudaram(self):
         self._preencher_pastas()
@@ -5168,6 +6386,8 @@ class Biblioteca(QWidget):
 
     def _depois_de_mudar(self, selecionar=None):
         """Depois de mexer nos arquivos: recarrega as janelas e marca o que acabou de chegar."""
+        self.pastas.resumo.esquecer()
+        self._preencher_pastas_mantendo()
         selecionar = selecionar or []
         for p in self.paineis:
             if p._ultimo is None and p not in self.visiveis():
@@ -5177,7 +6397,7 @@ class Biblioteca(QWidget):
         self.pastas.arquivos_mudaram.emit()
         self._atualizar_botoes()
 
-    def _miniatura_pronta(self, caminho, png):
+    def _miniatura_pronta(self, caminho):
         if self.isVisible() and not self.mini._pendentes:
             self._mostrar_cache()
         if caminho in self._detalhe_exemplos:
@@ -5703,8 +6923,8 @@ class Biblioteca(QWidget):
                 if i.data(Qt.ItemDataRole.UserRole) and i.data(PAPEL_TIPO) in ("modelo", "pasta")]
 
     def _png(self, caminho):
-        png = self.mini.caminho_cache(caminho)
-        return png if png and os.path.isfile(png) else None
+        """A miniatura do modelo (QPixmap), ou None enquanto ela não chega."""
+        return self.mini.pixmap(caminho) if self.mini.pedir(caminho, 1_000_000) else None
 
     def _acao_detalhe(self, botao):
         if not self._detalhe:
@@ -5743,8 +6963,11 @@ class Biblioteca(QWidget):
     def _mostrar_detalhes(self):
         itens = self._itens_selecionados()
         self._detalhe_exemplos = set()
+        self._detalhe_pastas = set()
         no_windows = sys.platform == "win32"
         self.det_b3.setVisible(no_windows)
+        if len(itens) != 1 or itens[0][0] != "modelo":
+            self._sem_previa()
         if not itens:
             self._detalhe = None
             for b in (self.det_b1, self.det_b2, self.det_b3):
@@ -5788,7 +7011,8 @@ class Biblioteca(QWidget):
                 except OSError:
                     pass
             for pasta in pastas[:40]:
-                qtd, ex, tam, _subs = resumo_da_pasta(pasta, 2000)
+                qtd, ex, tam, _subs, _e = self.pastas.resumo.pedir(pasta) or (0, [], 0, 0, False)
+                self._detalhe_pastas.add(pasta)
                 dentro += qtd
                 total += tam
                 exemplos.extend(ex[:max(0, 4 - len(exemplos))])
@@ -5826,7 +7050,8 @@ class Biblioteca(QWidget):
             self.det_b2.setText(T("Adicionar todos à mesa"))
             self.det_b3.setText(T("Mostrar no Explorer"))
             self.det_fat.hide()
-            qtd, exemplos, total, subs = resumo_da_pasta(caminho)
+            qtd, exemplos, total, subs, _e = self.pastas.resumo.pedir(caminho) or (0, [], 0, 0, False)
+            self._detalhe_pastas.add(caminho)
             self._detalhe_exemplos = set(exemplos)
             self.det_img.setText("")
             self.det_img.setPixmap(pixmap_pasta([self._png(e) for e in exemplos], self._tam_previa()))
@@ -5838,10 +7063,11 @@ class Biblioteca(QWidget):
         self.det_b3.setText(T("Mostrar na pasta"))
         self.det_fat.setVisible(self._vai_pro_fatiador([caminho]))
         self._detalhe_exemplos = {caminho}
+        self._pedir_previa(caminho)
         png = self._png(caminho)
-        if png:
+        if png is not None:
             self.det_img.setText("")
-            self.det_img.setPixmap(QPixmap(png).scaled(self._tam_previa(), self._tam_previa(), Qt.AspectRatioMode.KeepAspectRatio,
+            self.det_img.setPixmap(png.scaled(self._tam_previa(), self._tam_previa(), Qt.AspectRatioMode.KeepAspectRatio,
                                                        Qt.TransformationMode.SmoothTransformation))
         else:
             self.det_img.setPixmap(QPixmap())
@@ -5868,6 +7094,110 @@ class Biblioteca(QWidget):
         if st is not None:
             pares.append((T("Modificado em"), data_hora(st.st_mtime)))
         self.det_info.setText(linhas_html(pares))
+
+
+class PreviaGirando(QOpenGLWidget):
+    """O modelo selecionado, em 3D, girando no painel de detalhes. Arrastar gira com a mão; dois cliques abre."""
+    abrir = Signal()
+
+    def __init__(self, cor_atual):
+        super().__init__()
+        self.cor_atual = cor_atual
+        self.yaw, self.pitch, self.zoom = -55.0, 24.0, 1.0
+        self._dados = self._vbo = None
+        self._raio = 1.0
+        self._mouse = None
+        self._pausa = 0.0
+        self._ultimo = time.perf_counter()
+        self._timer = QTimer(self)
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self._passo)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+
+    def mostrar(self, v, n, raio):
+        self._dados, self._raio, self.zoom = (v, n), max(raio, 1e-3), 1.0
+        self.yaw, self.pitch, self._pausa = -55.0, 24.0, 0.0
+        self.update()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._ultimo = time.perf_counter()
+        self._timer.start()
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        self._timer.stop()
+
+    def _passo(self):
+        agora = time.perf_counter()
+        dt, self._ultimo = min(0.1, agora - self._ultimo), agora
+        if self._mouse is None and agora > self._pausa and self.window().isActiveWindow():
+            self.yaw += 32.0 * dt
+            self.update()
+
+    def initializeGL(self):
+        self.pintor = Pintor()
+        self._vbo = None
+        gl.glEnable(gl.GL_DEPTH_TEST)
+        gl.glEnable(gl.GL_MULTISAMPLE)
+        gl.glEnable(gl.GL_NORMALIZE)
+
+    def paintGL(self):
+        if self._dados is not None and (self._vbo is None or self._vbo[2] is not self._dados):
+            if self._vbo is not None:
+                gl.glDeleteBuffers(2, self._vbo[0])
+            self._vbo = (criar_vbo(*self._dados), len(self._dados[0]), self._dados)
+        f = QColor(Tema.cor("#1d2023"))
+        gl.glClearColor(f.redF(), f.greenF(), f.blueF(), 1.0)
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT)
+        if self._vbo is None:
+            return
+        y, p = math.radians(self.yaw), math.radians(self.pitch)
+        dist = self._raio / math.sin(math.radians(16)) * 1.08 / self.zoom
+        w, h = max(1, self.width()), max(1, self.height())
+        if w < h:
+            dist *= h / w
+        olho = dist * np.array([math.cos(p) * math.cos(y), math.cos(p) * math.sin(y), math.sin(p)])
+        proj = matriz_perspectiva(32, w / h, max(dist - self._raio * 1.5, dist * 0.02), dist + self._raio * 1.5)
+        vis = matriz_olhar(olho, np.zeros(3), np.array([0.0, 0.0, 1.0]))
+        gl.glMatrixMode(gl.GL_PROJECTION)
+        gl.glLoadMatrixf(np.ascontiguousarray(proj.T, dtype=np.float32))
+        gl.glMatrixMode(gl.GL_MODELVIEW)
+        gl.glLoadMatrixf(np.ascontiguousarray(vis.T, dtype=np.float32))
+        cor = self.cor_atual().getRgbF()[:3]
+        if self.pintor.ok:
+            self.pintor.usar_peca(cor, vis)
+        else:
+            gl.glEnable(gl.GL_LIGHTING)
+            gl.glEnable(gl.GL_LIGHT0)
+            gl.glEnable(gl.GL_COLOR_MATERIAL)
+            gl.glColor3f(*cor)
+        triangulos_vbo(self._vbo[0], self._vbo[1])
+        if self.pintor.ok:
+            gl.glUseProgram(0)
+
+    def mousePressEvent(self, e):
+        self._mouse = e.position()
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    def mouseMoveEvent(self, e):
+        if self._mouse is not None:
+            d, self._mouse = e.position() - self._mouse, e.position()
+            self.yaw -= d.x() * 0.6
+            self.pitch = max(-89.0, min(89.0, self.pitch + d.y() * 0.6))
+            self.update()
+
+    def mouseReleaseEvent(self, _e):
+        self._mouse = None
+        self._pausa = time.perf_counter() + 2.5     # espera um pouco e volta a girar
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+
+    def mouseDoubleClickEvent(self, _e):
+        self.abrir.emit()
+
+    def wheelEvent(self, e):
+        self.zoom = max(0.5, min(6.0, self.zoom * 1.12 ** (e.angleDelta().y() / 120)))
+        self.update()
 
 
 class ListaArrastavel(QListWidget):
@@ -5947,6 +7277,7 @@ class BibliotecaLateral(QWidget, NavegadorPastas):
         self.lista.setObjectName("grade")
         self.lista.setViewMode(QListView.ViewMode.IconMode)
         self.lista.setMovement(QListView.Movement.Static)
+        self.lista.setDragEnabled(True)         # (o Static desliga)
         self.lista.setResizeMode(QListView.ResizeMode.Adjust)
         self.lista.setWordWrap(True)
         self.lista.setIconSize(QSize(92, 92))
@@ -6034,6 +7365,40 @@ class BibliotecaLateral(QWidget, NavegadorPastas):
         return self._filtro_voltar(obj, ev) or super().eventFilter(obj, ev)
 
 
+class Carregando(QFrame):
+    """Cartão com barra de progresso no meio da janela, enquanto um arquivo pesado abre."""
+
+    def __init__(self, janela):
+        super().__init__(janela)
+        self.setObjectName("carregando")
+        self.setFixedWidth(400)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(20, 16, 20, 16)
+        v.setSpacing(10)
+        self.lb = QLabel("")
+        self.lb.setObjectName("nome")
+        v.addWidget(self.lb)
+        self.lb2 = QLabel("")
+        self.lb2.setObjectName("fraco")
+        v.addWidget(self.lb2)
+        self.barra = QProgressBar()
+        self.barra.setTextVisible(False)
+        self.barra.setFixedHeight(10)
+        v.addWidget(self.barra)
+        self.b = QPushButton(T("Cancelar"))
+        v.addWidget(self.b, 0, Qt.AlignmentFlag.AlignRight)
+        self.hide()
+
+    def mostrar(self, nome, detalhe, i, n):
+        self.lb.setText(self.lb.fontMetrics().elidedText(nome, Qt.TextElideMode.ElideMiddle, 350))
+        self.lb2.setText(detalhe)
+        self.barra.setRange(0, n if n > 1 else 0)     # um arquivo só: barra correndo
+        self.barra.setValue(i)
+        self.adjustSize()
+        pai = self.parentWidget()
+        self.move((pai.width() - self.width()) // 2, (pai.height() - self.height()) // 2)
+
+
 # ---------------------------------------------------------------------------
 #  Janela principal
 # ---------------------------------------------------------------------------
@@ -6044,6 +7409,9 @@ class Janela(QMainWindow):
         super().__init__()
         self.cfg = QSettings("VisualizadorSTL", "VisualizadorSTL")
         self.cena = Cena()
+        self._ocupado = False
+        self._arquivo_mesa = None
+        self._leitura, self._contas = Trabalhos(1), Trabalhos(1)
         self.setWindowTitle(nome_app())
         self.resize(1360, 840)
         self.setAcceptDrops(True)
@@ -6115,6 +7483,16 @@ class Janela(QMainWindow):
                            self.abrir_dialogo)
         b_adicionar = cmd_topo(T("Adicionar à mesa"), "mais", T("Adicionar modelos à mesa, mantendo os atuais (Ctrl+I)"),
                                self.importar_dialogo)
+        self.b_salvar = cmd_topo(T("Salvar mesa"), "salvar",
+                                 T("Guardar a mesa com todas as peças no lugar, para continuar depois (Ctrl+S)"))
+        self.b_salvar.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(self.b_salvar)
+        a = menu.addAction(T("Salvar"), self.salvar_mesa)
+        a.setShortcut(QKeySequence("Ctrl+S"))
+        a.setShortcutVisibleInContextMenu(True)
+        menu.addAction(T("Salvar como…"), lambda: self.salvar_mesa(True))
+        self.b_salvar.setMenu(menu)
+        self._controles_cena.append(self.b_salvar)
         self.b_exportar = cmd_topo(T("Exportar"), "colar", T("Salvar a mesa em STL, 3MF, OBJ ou PLY"))
         self.b_exportar.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(self.b_exportar)
@@ -6173,14 +7551,17 @@ class Janela(QMainWindow):
         vc.addWidget(self.paginas, 1)
         self.setCentralWidget(central)
 
-        self.statusBar().showMessage(T(
+        dica = QLabel(T(
             "Esquerdo na peça: mover   ·   Direito: girar a mesa (clique: menu)   ·   Meio ou Shift: deslocar   ·   "
             "Roda: zoom   ·   F: ajustar à tela"))
+        dica.setObjectName("fraco")
+        self._dica_mouse, self._texto_dica = dica, dica.text()
+        self.statusBar().addWidget(dica)        # os avisos aparecem por cima e depois a dica volta
 
         self._atalho(QKeySequence.StandardKey.Open, self.abrir_dialogo)
         self._atalho(QKeySequence("Ctrl+I"), self.importar_dialogo)
         self._atalho(QKeySequence("Ctrl+E"), self.exportar)
-        self._atalho(QKeySequence("F"), self.visor.enquadrar)
+        self._atalho(QKeySequence("F"), lambda: self.visor.enquadrar(True))
         self._atalho(QKeySequence("M"), lambda: self._alternar_ferramenta("mover"))
         self._atalho(QKeySequence("R"), lambda: self._alternar_ferramenta("girar"))
         self._atalho(QKeySequence("S"), lambda: self._alternar_ferramenta("escala"))
@@ -6199,6 +7580,10 @@ class Janela(QMainWindow):
         self._atalho([QKeySequence("Delete")], self.remover_objeto)
         self._atalho(QKeySequence("F1"), self.mostrar_atalhos)
 
+        self._carregando = Carregando(self)
+        self._atalho(QKeySequence("Ctrl+S"), self.salvar_mesa)
+        self.miniaturas.pronta.connect(self._icone_da_peca)
+        QGuiApplication.styleHints().colorSchemeChanged.connect(lambda *_: self._aplicar_tema())
         self._carregar_cfg()
         self._atualizar_painel()
 
@@ -6299,6 +7684,7 @@ class Janela(QMainWindow):
     def _pagina_mudou(self, pagina):
         # na Biblioteca a barra de cima some e a janela sobe; a troca de tela fica no canto das abas
         self._barra_topo.setVisible(pagina == self.PAG_VISUALIZADOR)
+        self._dica_mouse.setText(self._texto_dica if pagina == self.PAG_VISUALIZADOR else "")     # é sobre a mesa
 
     def _ir_para(self, pagina):
         self.paginas.setCurrentIndex(pagina)
@@ -6355,8 +7741,7 @@ class Janela(QMainWindow):
         v.setContentsMargins(14, 14, 12, 10)
         v.setSpacing(2)
         self.lb_secao = QLabel("")
-        self.lb_secao.setObjectName("secao_nav")
-        self.lb_secao.setContentsMargins(0, 0, 0, 0)
+        self.lb_secao.setObjectName("secao_lateral")
         v.addWidget(self.lb_secao)
         self.lb_nome = QLabel("")
         self.lb_nome.setObjectName("nome")
@@ -6549,7 +7934,7 @@ class Janela(QMainWindow):
         self.lb_escala.setObjectName("fraco")
         c.addWidget(self.lb_escala)
         self.lb_aviso = QLabel("")
-        self.lb_aviso.setStyleSheet("color: #ff7a7a;")
+        self.lb_aviso.setObjectName("erro")
         self.lb_aviso.setWordWrap(True)
         self.lb_aviso.hide()
         c.addWidget(self.lb_aviso)
@@ -6667,6 +8052,15 @@ class Janela(QMainWindow):
         v.setContentsMargins(0, 0, 4, 4)
         v.setSpacing(10)
 
+        caixa, c = self._cartao(T("Tema do programa"), "tema")
+        self.cmb_tema = QComboBox()
+        for chave, texto in (("sistema", T("Seguir o Windows")), ("escuro", T("Escuro")), ("claro", T("Claro"))):
+            self.cmb_tema.addItem(texto, chave)
+        self.cmb_tema.setCurrentIndex(max(0, self.cmb_tema.findData(str(self.cfg.value("tema", "sistema")))))
+        self.cmb_tema.currentIndexChanged.connect(self._mudou_tema)
+        c.addWidget(self.cmb_tema)
+        v.addWidget(caixa)
+
         caixa, c = self._cartao(T("Cor dos modelos"), "cor")
         linha = QHBoxLayout()
         linha.setSpacing(8)
@@ -6696,6 +8090,14 @@ class Janela(QMainWindow):
         self.cb_mesa.setChecked(True)
         self.cb_mesa.toggled.connect(self._mudou_mostrar_mesa)
         c.addWidget(self.cb_mesa)
+        self.cb_medidor = QCheckBox(T("Mostrar triângulos e FPS"))
+        self.cb_medidor.setChecked(self.cfg.value("medidor", False, type=bool))
+        self.cb_medidor.toggled.connect(lambda sim: (self.cfg.setValue("medidor", sim), self.visor.mostrar_medidor(sim)))
+        c.addWidget(self.cb_medidor)
+        cb = QCheckBox(T("Prévia girando na Biblioteca"))
+        cb.setChecked(self.cfg.value("previa_girando", True, type=bool))
+        cb.toggled.connect(self._mudou_previa)
+        c.addWidget(cb)
         v.addWidget(caixa)
 
         caixa, c = self._cartao(T("Mesa da impressora"), "mesa")
@@ -6823,6 +8225,7 @@ class Janela(QMainWindow):
             return
         novo = Modelo(m.original, m.caminho, m.nome, m.nomes_partes, m.rotulos)
         novo._partes = m._partes
+        novo.suaves = m.suaves
         novo.definir(R=m.R.copy(), S=m.S.copy())
         self.cena.registrar()
         self.cena.adicionar(novo)
@@ -6832,6 +8235,29 @@ class Janela(QMainWindow):
         self.visor.cor = QColor(cor)
         self.cfg.setValue("cor", cor)
         self._pintar_botao_cor()
+        self.visor.update()
+        self.miniaturas.recolorir()
+        self._atualizar_painel()
+
+    def _mudou_previa(self, sim):
+        self.cfg.setValue("previa_girando", sim)
+        self.biblioteca._previa_de = None
+        self.biblioteca._mostrar_detalhes()
+
+    def _mudou_tema(self, _i):
+        self.cfg.setValue("tema", self.cmb_tema.currentData())
+        self._aplicar_tema()
+
+    def _aplicar_tema(self):
+        """Troca as cores na hora, sem fechar o programa."""
+        if not Tema.escolher(str(self.cfg.value("tema", "sistema"))):
+            return
+        aplicar_tema(QApplication.instance())
+        renovar_icones()
+        self._pintar_botao_cor()
+        self.biblioteca._preencher_favoritos()
+        self.biblioteca._mostrar_detalhes()
+        self._atualizar_painel()
         self.visor.update()
 
     def _mudou_nome_mesa(self, texto):
@@ -6874,7 +8300,7 @@ class Janela(QMainWindow):
     # ---- janela "Atalhos" ----
     ATALHOS = (
         ("Visualizador", (
-            ("Ctrl+O", "Abrir"), ("Ctrl+I", "Adicionar à mesa"), ("Ctrl+E", "Exportar"),
+            ("Ctrl+O", "Abrir"), ("Ctrl+I", "Adicionar à mesa"), ("Ctrl+S", "Salvar mesa"), ("Ctrl+E", "Exportar"),
             ("Ctrl+Z / Ctrl+Y", "Desfazer / refazer"), ("Del", "Remover o objeto selecionado"),
             ("M · R · S", "Mover · girar · escalar"), ("D", "Medir"), ("L", "Face na mesa"),
             ("Ctrl + clique · Ctrl+A", "Selecionar várias peças · todas"),
@@ -7122,6 +8548,7 @@ class Janela(QMainWindow):
         for w in [self.cmb_modo, self.cb_mesa, self.ed_nome_mesa] + self.sb_mesa:
             w.blockSignals(False)
         self._pintar_botao_cor()
+        self.visor.mostrar_medidor(self.cb_medidor.isChecked())
         self.visor.enquadrar()
 
     def closeEvent(self, e):
@@ -7181,34 +8608,95 @@ class Janela(QMainWindow):
                 if lista.item(i).checkState() == Qt.CheckState.Checked]
 
     def _carregar(self, caminhos):
-        modelos, erros = [], []
+        """Lê os arquivos fora da janela (ela continua viva, com barra de progresso e Cancelar)."""
+        if self._ocupado:
+            return []
+        fila = []                                   # (caminho, itens do zip ou None)
         for c in caminhos:
-            try:
-                if c.lower().endswith(".zip"):
+            if c.lower().endswith(".zip"):
+                try:
                     membros = self._escolher_do_zip(c)
-                    if not membros:
-                        continue
-                    chave = hashlib.sha1(c.encode("utf-8", "ignore")).hexdigest()[:10]
-                    destino = pasta_temporaria(os.path.join("zip", chave))
-                    QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-                    try:
-                        for membro, alvo in extrair_do_zip(c, membros, destino):
+                except Exception as ex:
+                    QMessageBox.warning(self, nome_app(), T("Não foi possível abrir:") + f"\n\n{os.path.basename(c)}: {ex}")
+                    continue
+                if membros:
+                    fila.append((c, membros))
+            else:
+                fila.append((c, None))
+        if not fila:
+            return []
+        modelos, erros, andamento = [], [], [0]
+        cancelar = threading.Event()
+
+        def ler():
+            for i, (c, membros) in enumerate(fila):
+                andamento[0] = i
+                if cancelar.is_set():
+                    return
+                try:
+                    if c.lower().endswith(EXT_MESA):
+                        novos = ler_mesa(c)
+                        for m in novos:
+                            m.da_mesa = True
+                    elif membros is None:
+                        tris, nomes, rot = carregar_modelo_partes(c)
+                        novos = [Modelo(tris, c, None, nomes, rot)]
+                    else:
+                        novos = []
+                        chave = hashlib.sha1(c.encode("utf-8", "ignore")).hexdigest()[:10]
+                        for membro, alvo in extrair_do_zip(c, membros, pasta_temporaria(os.path.join("zip", chave))):
+                            if cancelar.is_set():
+                                return
                             try:
                                 tris, nomes, rot = carregar_modelo_partes(alvo)
-                                modelos.append(Modelo(tris, c, os.path.basename(membro), nomes, rot))
+                                novos.append(Modelo(tris, c, os.path.basename(membro), nomes, rot))
                             except Exception as ex:
                                 erros.append(f"{os.path.basename(c)} › {membro}: {ex}")
-                    finally:
-                        QApplication.restoreOverrideCursor()
-                else:
-                    QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-                    try:
-                        tris, nomes, rot = carregar_modelo_partes(c)
-                        modelos.append(Modelo(tris, c, None, nomes, rot))
-                    finally:
-                        QApplication.restoreOverrideCursor()
-            except Exception as ex:
-                erros.append(f"{os.path.basename(c)}: {ex}")
+                    for m in novos:
+                        m.preparar()
+                    modelos.extend(novos)
+                except MemoryError:
+                    erros.append(f"{os.path.basename(c)}: " + T("faltou memória para abrir este modelo"))
+                except Exception as ex:
+                    erros.append(f"{os.path.basename(c)}: {ex}")
+
+        self._ocupado = True
+        volta = QEventLoop()
+        self._leitura.fazer(ler, lambda _r, erro: (erro and erros.append(str(erro)), volta.quit()))
+        aviso = self._carregando
+        inicio = time.monotonic()
+
+        def atualizar():
+            if time.monotonic() - inicio < 0.18 or cancelar.is_set():
+                return
+            i = andamento[0]
+            c = fila[min(i, len(fila) - 1)][0]
+            try:
+                mb = f"{num(os.path.getsize(c) / (1024 * 1024), 1)} MB"
+            except OSError:
+                mb = ""
+            aviso.mostrar(os.path.basename(c), (T("{a} de {b}", a=i + 1, b=len(fila)) + "   ·   " if len(fila) > 1 else "") + mb,
+                          i, len(fila))
+            if not aviso.isVisible():
+                aviso.show()
+                aviso.raise_()
+
+        def parar():
+            cancelar.set()
+            volta.quit()
+        relogio = QTimer()
+        relogio.timeout.connect(atualizar)
+        relogio.start(60)
+        aviso.b.clicked.connect(parar)
+        try:
+            volta.exec()
+        finally:
+            relogio.stop()
+            aviso.b.clicked.disconnect(parar)
+            aviso.hide()
+            self._ocupado = False
+        if cancelar.is_set():
+            return []
         if erros:
             QMessageBox.warning(self, nome_app(), T("Não foi possível abrir:") + "\n\n" + "\n".join(erros[:12]))
         return modelos
@@ -7223,10 +8711,17 @@ class Janela(QMainWindow):
         if substituir:
             self.cena.pecas = []
             self.cena.selecionada = None
+            self._arquivo_mesa = None
         for m in modelos:
-            self.cena.adicionar(m)
-        if substituir and len(modelos) > 1:
+            if getattr(m, "da_mesa", False):        # veio de uma mesa salva: fica onde estava
+                self.cena.pecas.append(m)
+                self.cena.selecionada, self.cena.extras = m, []
+            else:
+                self.cena.adicionar(m)
+        if substituir and len(modelos) > 1 and not any(getattr(m, "da_mesa", False) for m in modelos):
             self.cena.organizar(self.visor.mesa[0])
+        if substituir and len(caminhos) == 1 and caminhos[0].lower().endswith(EXT_MESA):
+            self._arquivo_mesa = caminhos[0]
         self.cfg.setValue("ultima_pasta", os.path.dirname(caminhos[0]))
         self.biblioteca.anotar_recentes(caminhos)
         self.visor.aviso_partes.hide()
@@ -7249,6 +8744,42 @@ class Janela(QMainWindow):
         if caminhos:
             # mesa vazia: abre; já tem objeto: importa junto
             self.abrir(caminhos, substituir=not self.cena.pecas)
+
+    # ---- salvar a mesa ----
+    def salvar_mesa(self, como=False):
+        if not self.cena.pecas or self._ocupado:
+            return
+        caminho = None if como else self._arquivo_mesa
+        if caminho is None:
+            nome = os.path.splitext(self.cena.pecas[0].nome)[0] if len(self.cena.pecas) == 1 else T("Minha mesa")
+            pasta = os.path.dirname(self._arquivo_mesa) if self._arquivo_mesa else str(
+                self.cfg.value("ultima_pasta", os.path.expanduser("~")))
+            nome = re.sub(r'[<>:"/\\|?*]+', "_", nome)
+            caminho, _ = QFileDialog.getSaveFileName(self, T("Salvar mesa"), os.path.join(pasta, nome + EXT_MESA),
+                                                     f"{T('Mesa do MeshDeck')} (*{EXT_MESA})")
+            if not caminho:
+                return
+            if not caminho.lower().endswith(EXT_MESA):
+                caminho += EXT_MESA
+        # fotografia da mesa: dá para continuar mexendo enquanto grava
+        pecas = [copy.copy(m) for m in self.cena.pecas]
+        self.statusBar().showMessage(T("Salvando a mesa…"))
+
+        def pronto(_r, erro):
+            if erro is not None:
+                self.statusBar().clearMessage()
+                QMessageBox.critical(self, nome_app(), T("Não foi possível salvar a mesa:") + f"\n{erro}")
+                return
+            self._arquivo_mesa = caminho
+            self.biblioteca.anotar_recentes([caminho])
+            self.statusBar().showMessage(T("Mesa salva: {c}", c=caminho), 6000)
+        self._leitura.fazer(lambda: salvar_mesa(caminho, pecas), pronto)
+
+    def _icone_da_peca(self, caminho):
+        pm = self.miniaturas.pixmap(caminho)
+        for i, m in enumerate(self.cena.pecas):
+            if m.caminho == caminho and pm is not None and i < self.lista_objetos.count():
+                self.lista_objetos.item(i).setIcon(QIcon(pm))
 
     # ---- exportar ----
     def _sufixo(self, m):
@@ -7441,17 +8972,27 @@ class Janela(QMainWindow):
         """Mostra 'Este modelo tem N partes · Separar' quando o arquivo aberto tem partes soltas."""
         self.visor.aviso_partes.hide()
         self._modelo_aviso = None
-        for m in modelos:
-            if len(m.original) > 1_500_000 or not any(m is q for q in self.cena.pecas):
-                continue
-            try:
-                n = len(m.partes())
-            except Exception:
-                continue
-            if n > 1:
+        candidatos = [m for m in modelos if len(m.original) <= 1_500_000 and not getattr(m, "da_mesa", False)]
+
+        def contar():
+            for m in candidatos:
+                if any(m is q for q in self.cena.pecas) and len(m.partes()) > 1:
+                    return m
+            return None
+
+        def chegou(m, _erro):
+            if m is not None and any(m is q for q in self.cena.pecas):
                 self._modelo_aviso = m
-                self.visor.mostrar_aviso_partes(T("“{nome}” tem {n} partes soltas", nome=m.nome, n=n))
-                return
+                self.visor.mostrar_aviso_partes(T("“{nome}” tem {n} partes soltas", nome=m.nome, n=len(m.partes())))
+        if candidatos:
+            self._contas.fazer(contar, chegou)
+
+    def _suavizar_novas(self):
+        """Peças que acabaram de chegar: calcula a superfície lisa em segundo plano."""
+        for m in self.cena.pecas:
+            if m.suaves is None and not getattr(m, "_na_fila", False) and len(m.base) <= SUAVIZAR_ATE:
+                m._na_fila = True
+                self._contas.fazer(m.suavizar, lambda sim, _e: sim and self.visor.update())
 
     def _separar_do_aviso(self):
         m = getattr(self, "_modelo_aviso", None)
@@ -7604,9 +9145,7 @@ class Janela(QMainWindow):
         cor = QColorDialog.getColor(self.visor.cor, self, T("Cor do objeto"))
         if cor.isValid():
             self.visor.cor = cor
-            self.cfg.setValue("cor", cor.name())
-            self._pintar_botao_cor()
-            self.visor.update()
+            self._cor_rapida(cor.name())
 
     def _pintar_botao_cor(self):
         c = self.visor.cor
@@ -7701,15 +9240,15 @@ class Janela(QMainWindow):
 
     def _atualizar_painel(self):
         self._atualizar_barra_mesa()
+        self._suavizar_novas()
         self.lista_objetos.blockSignals(True)
         self.lista_objetos.clear()
         for i, m in enumerate(self.cena.pecas):
             it = QListWidgetItem(m.nome)
             it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             it.setCheckState(Qt.CheckState.Unchecked if getattr(m, "oculto", False) else Qt.CheckState.Checked)
-            png = self.miniaturas.caminho_cache(m.caminho)
-            if png and os.path.isfile(png):
-                it.setIcon(QIcon(png))
+            if self.miniaturas.pedir(m.caminho, 999) and self.miniaturas.pixmap(m.caminho) is not None:
+                it.setIcon(QIcon(self.miniaturas.pixmap(m.caminho)))
             d = m.dim
             it.setToolTip(f"{m.caminho}\n{num(d[0])} × {num(d[1])} × {num(d[2])} mm")
             self.lista_objetos.addItem(it)
@@ -7772,8 +9311,98 @@ class Janela(QMainWindow):
 
 
 # ---------------------------------------------------------------------------
-#  Tema escuro
+#  Tema (escuro, claro ou o do Windows)
 # ---------------------------------------------------------------------------
+class Tema:
+    """As cores são escritas para o tema escuro; no claro cada uma vira a equivalente clara."""
+    claro = False
+    _ESPECIAIS = {"#173b37": "#cfeeea", "#1d4a45": "#bce6e0", "#16302d": "#dbf3f0", "#5fe0cf": "#00776a", "#ffffff": "#ffffff", "#26423f": "#b9dcd8",
+                  "#06201d": "#ffffff", "#ff7a7a": "#c93434", COR_DESTAQUE: "#00a08e"}
+    _GL = {"ceu": ((0.20, 0.22, 0.25), (0.97, 0.98, 0.99)), "chao": ((0.09, 0.10, 0.11), (0.80, 0.83, 0.86)),
+           "mesa": ((0.17, 0.18, 0.20), (0.90, 0.92, 0.94)), "linha": ((0.25, 0.26, 0.29), (0.80, 0.82, 0.85)),
+           "linha_forte": ((0.36, 0.38, 0.42), (0.64, 0.67, 0.71))}
+
+    @classmethod
+    def gl(cls, nome):
+        return cls._GL[nome][1 if cls.claro else 0]
+
+    @classmethod
+    def cor(cls, c):
+        """Uma cor #rrggbb do tema escuro no tema atual."""
+        if not cls.claro:
+            return c
+        c = c.lower()
+        if len(c) == 4:
+            c = "#" + "".join(x * 2 for x in c[1:])
+        if c in cls._ESPECIAIS:
+            return cls._ESPECIAIS[c]
+        r, g, b = (int(c[i:i + 2], 16) / 255 for i in (1, 3, 5))
+        v = (r + g + b) / 3
+        if max(r, g, b) - min(r, g, b) > 0.22:
+            return c
+        if v < 0.09:
+            n = 0.955
+        elif v < 0.30:
+            n = 1.0 - (v - 0.09) * 0.95      # quanto mais escuro o fundo, mais claro fica
+        elif v < 0.45:
+            n = 0.64
+        else:
+            n = max(0.09, 0.98 - v * 0.95)
+        t = (r - v, g - v, b - v)
+        return "#%02x%02x%02x" % tuple(int(round(255 * min(1.0, max(0.0, n + x * 0.5)))) for x in t)
+
+    @classmethod
+    def qss(cls, texto):
+        if not cls.claro:
+            return texto
+        saida = []
+        for regra in texto.split("}"):
+            no_destaque = "background: " + COR_DESTAQUE in regra or "background: #00c4ae" in regra
+            if not no_destaque:
+                regra = re.sub(r"color: white\b", "color: rgb(20,24,28)", regra)
+            regra = re.sub(r"rgba\((?:20,22,25|31,33,36),(\d+)\)", r"rgba(255,255,255,\1)", regra)
+            saida.append(re.sub(r"#[0-9a-fA-F]{6}\b|(?<=: )#[0-9a-fA-F]{3}\b", lambda m: cls.cor(m.group(0)), regra))
+        return "}".join(saida)
+
+    @staticmethod
+    def do_windows():
+        return QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Light
+
+    @classmethod
+    def escolher(cls, modo):
+        """modo: "sistema", "escuro" ou "claro". Devolve True se mudou."""
+        claro = cls.do_windows() if modo == "sistema" else modo == "claro"
+        mudou, cls.claro = claro != cls.claro, claro
+        return mudou
+
+
+def _setas():
+    """Setinhas dos campos de número e das listas (o estilo só aceita imagem em arquivo)."""
+    caminhos = []
+    for nome, pontos in (("cima", ((4, 13), (10, 7), (16, 13))), ("baixo", ((4, 7), (10, 13), (16, 7)))):
+        pm = QPixmap(20, 20)
+        pm.fill(Qt.GlobalColor.transparent)
+        q = QPainter(pm)
+        q.setRenderHint(QPainter.RenderHint.Antialiasing)
+        q.setPen(QPen(QColor(Tema.cor("#b5bac1")), 2.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                      Qt.PenJoinStyle.RoundJoin))
+        q.drawPolyline([QPointF(x, y) for x, y in pontos])
+        q.end()
+        c = os.path.join(pasta_dados("tema"), f"seta_{nome}_{'claro' if Tema.claro else 'escuro'}.png")
+        pm.save(c, "PNG")
+        caminhos.append('"' + c.replace("\\", "/") + '"')
+    pm = QPixmap(28, 28)
+    pm.fill(Qt.GlobalColor.transparent)
+    q = QPainter(pm)
+    q.setRenderHint(QPainter.RenderHint.Antialiasing)
+    q.setPen(QPen(QColor("white"), 3.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    q.drawPolyline([QPointF(7, 14.5), QPointF(12, 19.5), QPointF(21, 9)])
+    q.end()
+    c = os.path.join(pasta_dados("tema"), "marcado.png")
+    pm.save(c, "PNG")
+    return caminhos + ['"' + c.replace("\\", "/") + '"']
+
+
 def aplicar_tema(app):
     app.setStyle("Fusion")
     p = QPalette()
@@ -7782,15 +9411,16 @@ def aplicar_tema(app):
         QPalette.ColorRole.Base: "#15171a", QPalette.ColorRole.AlternateBase: "#24272b",
         QPalette.ColorRole.Text: "#e6e6e6", QPalette.ColorRole.Button: "#2c2f34",
         QPalette.ColorRole.ButtonText: "#e6e6e6", QPalette.ColorRole.Highlight: COR_DESTAQUE,
-        QPalette.ColorRole.HighlightedText: "#ffffff", QPalette.ColorRole.ToolTipBase: "#2c2f34",
+        QPalette.ColorRole.HighlightedText: "#fefefe", QPalette.ColorRole.ToolTipBase: "#2c2f34",
         QPalette.ColorRole.ToolTipText: "#e6e6e6", QPalette.ColorRole.PlaceholderText: "#777777",
     }
     for papel, cor in cores.items():
-        p.setColor(papel, QColor(cor))
-    p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor("#666"))
-    p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor("#666"))
+        p.setColor(papel, QColor(Tema.cor(cor)))
+    p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor(Tema.cor("#666666")))
+    p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor(Tema.cor("#666666")))
     app.setPalette(p)
-    app.setStyleSheet(f"""
+    seta_cima, seta_baixo, marcado = _setas()
+    app.setStyleSheet(Tema.qss(f"""
         QWidget {{ font-size: 13px; }}
         QFrame#topo {{ background: #17191c; border-bottom: 1px solid #33363b; }}
         QFrame#topo QPushButton {{ background: transparent; border: 1px solid #3c4046; border-radius: 8px; padding: 6px 14px; }}
@@ -7856,7 +9486,21 @@ def aplicar_tema(app):
         QLabel#previa {{ background: #16181b; border: 1px solid #33363b; border-radius: 8px; color: #8a8f96; }}
         QToolButton#mais {{ background: {COR_DESTAQUE}; color: white; border: none; border-radius: 5px;
                             font-weight: bold; font-size: 16px; min-width: 28px; min-height: 26px; }}
-        QComboBox QAbstractItemView {{ background: #26292d; selection-background-color: {COR_DESTAQUE}; }}
+        QComboBox QAbstractItemView {{ background: #26292d; selection-background-color: {COR_DESTAQUE}; selection-color: #ffffff; }}
+        QLineEdit, QDoubleSpinBox {{ selection-background-color: {COR_DESTAQUE}; selection-color: #ffffff; }}
+        QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{ width: 20px; border: none; background: transparent;
+                                                                  subcontrol-origin: border; }}
+        QDoubleSpinBox::up-button {{ subcontrol-position: top right; }}
+        QDoubleSpinBox::down-button {{ subcontrol-position: bottom right; }}
+        QDoubleSpinBox::up-arrow {{ image: url({seta_cima}); width: 9px; height: 9px; }}
+        QDoubleSpinBox::down-arrow, QComboBox::down-arrow {{ image: url({seta_baixo}); width: 9px; height: 9px; }}
+        QComboBox::drop-down {{ border: none; width: 22px; }}
+        QCheckBox::indicator, QListWidget::indicator {{ width: 14px; height: 14px; border-radius: 4px;
+                                                        border: 1px solid #5c6066; background: #15171a; }}
+        QCheckBox::indicator:hover, QListWidget::indicator:hover {{ border-color: {COR_DESTAQUE}; }}
+        QCheckBox::indicator:checked, QListWidget::indicator:checked {{ background: {COR_DESTAQUE};
+                                                        border-color: {COR_DESTAQUE}; image: url({marcado}); }}
+        QPushButton#principal:disabled {{ background: #26423f; color: #7d838a; }}
         QMenu::separator {{ height: 1px; background: #3c4046; margin: 4px 8px; }}
         QMenu::item:disabled {{ color: #666; }}
         QStatusBar {{ background: #17191c; color: #9aa0a6; }}
@@ -7885,6 +9529,7 @@ def aplicar_tema(app):
         QPushButton#item_nav:hover {{ background: #25282c; }}
         QPushButton#item_nav[ativo="true"] {{ background: #173b37; color: white; }}
         QLabel#secao_nav {{ color: #7d838a; font-size: 11px; letter-spacing: 1px; padding: 14px 10px 4px 10px; }}
+        QLabel#secao_lateral {{ color: #7d838a; font-size: 11px; letter-spacing: 1px; padding: 2px 0 4px 0; }}
         QListWidget#lista_nav, QTreeWidget#arvore_nav {{ background: transparent; border: none; padding: 0; }}
         QListWidget#lista_nav::item {{ padding: 6px 8px; border-radius: 6px; color: #c9cdd2; }}
         QListWidget#lista_nav::item:hover {{ background: #25282c; }}
@@ -7922,7 +9567,7 @@ def aplicar_tema(app):
         QListWidget#grade::item:hover:!selected {{ background: #24282c; border-color: #34383d; }}
         QListWidget#grade::item:selected {{ background: #16302d; border: 1px solid {COR_DESTAQUE}; color: white; }}
         QFrame#painel[ativo="true"] {{ border: 1px solid {COR_DESTAQUE}; }}
-        QWidget#cab_painel QTabBar::tab {{ padding: 4px 6px 4px 10px; margin-right: 2px; max-width: 180px; font-size: 12px; }}
+        QWidget#cab_painel QTabBar::tab {{ padding: 5px 6px 5px 12px; margin-right: 2px; min-width: 60px; font-size: 12px; }}
         QLabel#numero_painel {{ color: {COR_DESTAQUE}; font-size: 16px; font-weight: bold; padding: 0 2px; }}
         QToolButton#mais_aba {{ background: transparent; border: 1px solid #3c4046; border-radius: 6px;
                                 font-weight: bold; min-width: 24px; min-height: 22px; }}
@@ -7943,7 +9588,12 @@ def aplicar_tema(app):
         QTreeWidget::item:selected {{ background: rgba(0,174,155,110); color: white; }}
         QProgressBar {{ background: #15171a; border: 1px solid #3c4046; border-radius: 5px; text-align: center; }}
         QProgressBar::chunk {{ background: {COR_DESTAQUE}; border-radius: 4px; }}
-    """)
+        QLabel#medidor {{ background: rgba(20,22,25,170); color: #b8bdc3; border-radius: 6px; padding: 4px 9px; font-size: 12px; }}
+        QFrame#carregando {{ background: #1b1e21; border: 1px solid {COR_DESTAQUE}; border-radius: 12px; }}
+        QLabel#nota {{ color: #8a8f96; font-size: 15px; }}
+        QLabel#erro {{ color: #ff7a7a; }}
+        QLabel#dica3d {{ color: #9aa0a6; font-size: 18px; background: transparent; }}
+    """))
 
 
 # ---------------------------------------------------------------------------
@@ -8033,10 +9683,8 @@ def main():
             pass
     _limpar_temporarios()
 
-    fmt = QSurfaceFormat()
-    fmt.setDepthBufferSize(24)
-    fmt.setSamples(4)
-    QSurfaceFormat.setDefaultFormat(fmt)
+    QSurfaceFormat.setDefaultFormat(formato_gl())
+    sys.setswitchinterval(0.002)   # a janela responde mais rápido enquanto há contas em segundo plano
 
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NOME)
@@ -8045,6 +9693,7 @@ def main():
     codigo = str(cfg.value("idioma", "")) or idiomas.detectar(QLocale.system().name())
     idiomas.definir(codigo)
     QLocale.setDefault(QLocale(idiomas.LOCALES_QT[idiomas.atual()]))
+    Tema.escolher(str(cfg.value("tema", "sistema")))
     aplicar_tema(app)
     icone = caminho_recurso("icone.ico")
     if os.path.isfile(icone):

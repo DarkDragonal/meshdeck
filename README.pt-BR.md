@@ -32,6 +32,10 @@ Uma alternativa gratuita ao 3D Viewer do Windows, que foi descontinuado.
 - **Biblioteca no estilo do Explorer do Windows 11:** voltar, avançar e pasta de cima no topo (Alt+← / Alt+→ e os botões laterais do mouse), **Recentes**, **Favoritos**, árvore de pastas, ordenar por nome, data, tamanho ou tipo, painel de **Detalhes** que abre, fecha e muda de largura (Alt+Shift+P); as pastas mostram uma colagem dos modelos de dentro, alterne entre **Miniaturas** e **Lista**, ajuste o tamanho das miniaturas com a barra ou Ctrl + roda do mouse, busque por nome e veja os detalhes (dimensões, triângulos, tamanho e data).
 - **Organize seus arquivos sem sair do programa:** copiar, recortar, colar, renomear (F2), duplicar, criar pasta, extrair .zip e excluir (vai para a Lixeira). Tudo pode ser desfeito com **Ctrl+Z**, e nomes repetidos perguntam se é para substituir, pular ou manter os dois.
 - **Até 4 janelas lado a lado**, cada uma com suas abas: arraste arquivos de uma para outra para mover (com Ctrl, copia) ou traga arquivos direto do Explorer do Windows.
+- **Salvar a mesa** (Ctrl+S): guarda todas as peças no lugar num arquivo `.meshdeck`, para continuar depois.
+- **Leve com modelos pesados:** os arquivos abrem em segundo plano, com barra de progresso e Cancelar; as miniaturas também.
+- **Visual:** sombra na mesa, superfícies lisas, contorno na peça selecionada, câmera animada, giro automático e tema claro ou escuro (segue o Windows).
+- **Prévia girando** do modelo selecionado na Biblioteca, e arrastar arquivos e pastas entre pastas, árvore, Favoritos e abas.
 - **Separar e juntar peças:** um arquivo com várias partes soltas vira peças separadas (no 3MF, com os nomes do arquivo), que dá para mover sozinhas; **Ctrl + clique** seleciona várias para mover, girar ou juntar; **Face na mesa** (L) deita a face clicada na mesa.
 - **Exportar em STL, 3MF, OBJ ou PLY** (tudo num arquivo ou cada peça num arquivo) e **tirar print da mesa (PNG)** pelo botão direito.
 - **Painel lateral com 5 abas:** Objeto, Peças na mesa (esconder, duplicar, ocupação da mesa), Biblioteca rápida (arraste para a mesa), Aparência (cores, nome e tamanho da mesa) e Configurações.
