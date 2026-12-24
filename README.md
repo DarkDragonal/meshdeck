@@ -29,7 +29,7 @@ A free alternative to the discontinued Windows 3D Viewer.
 - **Multiple objects on the bed:** import more models, select with a click and use **Auto-arrange** to spread them out without touching.
 - **Undo and redo** (Ctrl+Z / Ctrl+Y) for every change.
 - **Configurable build volume:** objects turn red when they leave the print area.
-- **Library** that works like a file explorer: browse into folders (← button, Backspace or the mouse back button), folders show a collage of the models inside, switch between **Thumbnails** and **List**, resize thumbnails with a slider or Ctrl + mouse wheel, search by name and see details (dimensions, triangles, size and date).
+- **Library** that works like a file explorer: browse into folders (← button, Backspace or the mouse back button), folders show a collage of the models inside, switch between **Thumbnails** and **List**, resize thumbnails in Settings or with Ctrl + mouse wheel, search by name and see details (dimensions, triangles, size and date).
 - **Manage your files without leaving the app:** copy, cut, paste, rename (F2), duplicate, new folder, extract .zip and delete (goes to the Recycle Bin). Everything can be undone with **Ctrl+Z**, and duplicate names ask whether to replace, skip or keep both.
 - **Up to 4 panes side by side**, each with its own tabs: drag files from one to another to move them (Ctrl copies) or drop files straight from Windows Explorer.
 - **Save the plate** (Ctrl+S): keeps every part in place in a `.meshdeck` file, to continue later.
@@ -38,8 +38,9 @@ A free alternative to the discontinued Windows 3D Viewer.
 - **Rotating preview** of the selected model in the Library, and drag files and folders between folders, tree, Favorites and tabs.
 - **Split and merge parts:** a file with several loose parts becomes separate parts (named as in the 3MF) that you can move on their own; **Ctrl + click** selects several to move, rotate or merge; **Lay face on plate** (L) puts the clicked face down on the plate.
 - **Export to STL, 3MF, OBJ or PLY** (all in one file or each part in its own file) and **take a screenshot of the plate (PNG)** from the right-click menu.
-- **Side panel with 5 tabs:** Object, Parts on the plate (hide, duplicate, plate usage), Quick library (drag onto the plate), Appearance (colors, plate name and size) and Settings.
-- **Windows 11–style library:** back, forward and up at the top (Alt+← / Alt+→ and the mouse side buttons), **Recent**, **Favorites**, folder tree, sort by name, date, size or type, and a **Details** pane you can show, hide and resize (Alt+Shift+P).
+- **Side panel with 5 tabs:** Object, Parts on the plate (hide, duplicate, plate usage), Quick library (drag onto the plate), Appearance (colors, plate name and size) and Settings. The width is adjustable and one button hides the panel.
+- **Three ways to switch between Library and Viewer:** switch, side bar or single button, your choice, plus **Ctrl+Tab** in all of them.
+- **Windows 11–style library:** back, forward and up at the top (Alt+← / Alt+→ and the mouse side buttons), **Recent**, **Favorites**, **Your folders** (each added folder with its name, location and model count), sort by name, date, size or type, and a **Details** pane you can show, hide and resize (Alt+Shift+P).
 - **For 3D printing: open in your slicer.** Pick your slicer in **Settings → Slicer** (OrcaSlicer, PrusaSlicer, Bambu Studio, UltiMaker Cura, SuperSlicer, Creality Print, CHITUBOX, Lychee Slicer or any other). Right-clicking a model in the library or on the plate then shows **Open in slicer**. From the plate, objects keep their current position. If you only want to view models, you can ignore this option.
 - **7 languages:** Português (Brasil), English, Español, Français, Deutsch, Italiano and 日本語. The program starts in your Windows language and can be changed in **Settings → Language**.
 
@@ -69,7 +70,7 @@ A free alternative to the discontinued Windows 3D Viewer.
 
 All shortcuts, including the library ones, are in **Settings → Keyboard shortcuts** (or **F1**). The most used tools are also in the toolbar at the top left of the plate.
 
-**Updates:** the GitHub version tells you at the bottom of the window when a new version is out (it checks GitHub at most once a day; you can turn it off in **Settings → Updates**). The Microsoft Store version is updated by the Store.
+**Updates:** the GitHub version tells you at the bottom of the window when a new version is out (it checks GitHub at most once a day; you can turn it off in **Settings → System**). The Microsoft Store version is updated by the Store.
 
 ## Installation
 
@@ -93,7 +94,7 @@ python MeshDeck.py
 ```
 
 ### Open files with a double-click
-In the program (`.exe` version), go to **Settings → Windows → Set as default viewer** and follow the instructions. It works for `.stl`, `.3mf`, `.obj` and `.ply`.
+In the program (`.exe` version), go to **Settings → System → Use as default viewer** and follow the instructions. It works for `.stl`, `.3mf`, `.obj` and `.ply`.
 
 ## FAQ
 
@@ -101,7 +102,7 @@ In the program (`.exe` version), go to **Settings → Windows → Set as default
 In `%APPDATA%\VisualizadorSTL` (the old name is kept so updates keep your settings). If something goes wrong, the `erros.log` file in that folder helps find the cause. Thumbnails can be cleared in **Library → Clear thumbnail cache**.
 
 **The model shows up in red.**
-It is outside the build volume. Set your printer size in **Settings → Build volume** (default is 225 × 225 × 265 mm).
+It is outside the build volume. Set your printer size in **Appearance → Printer plate** (default is 220 × 220 × 250 mm).
 
 ## Translations
 

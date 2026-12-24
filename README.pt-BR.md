@@ -29,7 +29,7 @@ Uma alternativa gratuita ao 3D Viewer do Windows, que foi descontinuado.
 - **Vários objetos na mesa:** importe mais modelos, selecione com um clique e use **Organizar automaticamente** para distribuí-los sem encostar.
 - **Desfazer e refazer** (Ctrl+Z / Ctrl+Y) em todas as alterações.
 - **Volume de impressão configurável:** o objeto fica vermelho quando sai da área da mesa.
-- **Biblioteca no estilo do Explorer do Windows 11:** voltar, avançar e pasta de cima no topo (Alt+← / Alt+→ e os botões laterais do mouse), **Recentes**, **Favoritos**, árvore de pastas, ordenar por nome, data, tamanho ou tipo, painel de **Detalhes** que abre, fecha e muda de largura (Alt+Shift+P); as pastas mostram uma colagem dos modelos de dentro, alterne entre **Miniaturas** e **Lista**, ajuste o tamanho das miniaturas com a barra ou Ctrl + roda do mouse, busque por nome e veja os detalhes (dimensões, triângulos, tamanho e data).
+- **Biblioteca no estilo do Explorer do Windows 11:** voltar, avançar e pasta de cima no topo (Alt+← / Alt+→ e os botões laterais do mouse), **Recentes**, **Favoritos**, **Suas pastas** (cada pasta adicionada com nome, lugar e quantidade de modelos), ordenar por nome, data, tamanho ou tipo, painel de **Detalhes** que abre, fecha e muda de largura (Alt+Shift+P); as pastas mostram uma colagem dos modelos de dentro, alterne entre **Miniaturas** e **Lista**, ajuste o tamanho das miniaturas nas Configurações ou com Ctrl + roda do mouse, busque por nome e veja os detalhes (dimensões, triângulos, tamanho e data).
 - **Organize seus arquivos sem sair do programa:** copiar, recortar, colar, renomear (F2), duplicar, criar pasta, extrair .zip e excluir (vai para a Lixeira). Tudo pode ser desfeito com **Ctrl+Z**, e nomes repetidos perguntam se é para substituir, pular ou manter os dois.
 - **Até 4 janelas lado a lado**, cada uma com suas abas: arraste arquivos de uma para outra para mover (com Ctrl, copia) ou traga arquivos direto do Explorer do Windows.
 - **Salvar a mesa** (Ctrl+S): guarda todas as peças no lugar num arquivo `.meshdeck`, para continuar depois.
@@ -38,7 +38,8 @@ Uma alternativa gratuita ao 3D Viewer do Windows, que foi descontinuado.
 - **Prévia girando** do modelo selecionado na Biblioteca, e arrastar arquivos e pastas entre pastas, árvore, Favoritos e abas.
 - **Separar e juntar peças:** um arquivo com várias partes soltas vira peças separadas (no 3MF, com os nomes do arquivo), que dá para mover sozinhas; **Ctrl + clique** seleciona várias para mover, girar ou juntar; **Face na mesa** (L) deita a face clicada na mesa.
 - **Exportar em STL, 3MF, OBJ ou PLY** (tudo num arquivo ou cada peça num arquivo) e **tirar print da mesa (PNG)** pelo botão direito.
-- **Painel lateral com 5 abas:** Objeto, Peças na mesa (esconder, duplicar, ocupação da mesa), Biblioteca rápida (arraste para a mesa), Aparência (cores, nome e tamanho da mesa) e Configurações.
+- **Painel lateral com 5 abas:** Objeto, Peças na mesa (esconder, duplicar, ocupação da mesa), Biblioteca rápida (arraste para a mesa), Aparência (cores, nome e tamanho da mesa) e Configurações. A largura é ajustável e um botão esconde o painel.
+- **Três jeitos de trocar entre Biblioteca e Visualizador:** chave, trilho lateral ou botão único, à sua escolha, e **Ctrl+Tab** em todos.
 - **Para quem imprime em 3D: abrir no fatiador.** Escolha o seu fatiador em **Configurações → Fatiador** (OrcaSlicer, PrusaSlicer, Bambu Studio, UltiMaker Cura, SuperSlicer, Creality Print, CHITUBOX, Lychee Slicer ou outro). Aí o botão direito num modelo da biblioteca ou na mesa ganha **Abrir no fatiador**. Da mesa, os objetos vão já na posição em que estão. Quem só quer ver os modelos pode ignorar essa opção.
 - **7 idiomas:** Português, English, Español, Français, Deutsch, Italiano e 日本語. O programa abre no idioma do Windows e pode ser trocado em **Configurações → Idioma**.
 
@@ -68,7 +69,7 @@ Uma alternativa gratuita ao 3D Viewer do Windows, que foi descontinuado.
 
 Todos os atalhos, inclusive os da biblioteca, ficam em **Configurações → Atalhos do teclado** (ou **F1**). As ferramentas mais usadas também ficam na barra no canto superior esquerdo da mesa.
 
-**Atualizações:** a versão do GitHub avisa no rodapé da janela quando sai versão nova (consulta o GitHub no máximo uma vez por dia; dá pra desligar em **Configurações → Atualizações**). A versão da Microsoft Store é atualizada pela própria loja.
+**Atualizações:** a versão do GitHub avisa no rodapé da janela quando sai versão nova (consulta o GitHub no máximo uma vez por dia; dá pra desligar em **Configurações → Sistema**). A versão da Microsoft Store é atualizada pela própria loja.
 
 ## Instalação
 
@@ -92,7 +93,7 @@ python MeshDeck.py
 ```
 
 ### Abrir arquivos com dois cliques
-No programa (versão `.exe`), vá em **Configurações → Windows → Definir como visualizador padrão** e siga as instruções. Isso vale para `.stl`, `.3mf`, `.obj` e `.ply`.
+No programa (versão `.exe`), vá em **Configurações → Sistema → Usar como visualizador padrão** e siga as instruções. Isso vale para `.stl`, `.3mf`, `.obj` e `.ply`.
 
 ## Perguntas frequentes
 
@@ -100,7 +101,7 @@ No programa (versão `.exe`), vá em **Configurações → Windows → Definir c
 Em `%APPDATA%\VisualizadorSTL` (o nome antigo foi mantido para quem atualiza não perder as configurações). Se algo der errado, o arquivo `erros.log` dessa pasta ajuda a descobrir o motivo. As miniaturas podem ser apagadas em **Biblioteca → Limpar cache de miniaturas**.
 
 **O modelo aparece vermelho.**
-Ele está fora do volume de impressão. Ajuste o tamanho da sua impressora em **Configurações → Volume de impressão** (o padrão é 225 × 225 × 265 mm).
+Ele está fora do volume de impressão. Ajuste o tamanho da sua impressora em **Aparência → Mesa da impressora** (o padrão é 220 × 220 × 250 mm).
 
 ## Traduções
 
