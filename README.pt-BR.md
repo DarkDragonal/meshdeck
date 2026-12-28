@@ -98,7 +98,7 @@ No programa (versão `.exe`), vá em **Configurações → Sistema → Usar como
 ## Perguntas frequentes
 
 **Onde ficam as configurações e as miniaturas?**
-Em `%APPDATA%\VisualizadorSTL` (o nome antigo foi mantido para quem atualiza não perder as configurações). Se algo der errado, o arquivo `erros.log` dessa pasta ajuda a descobrir o motivo. As miniaturas podem ser apagadas em **Biblioteca → Limpar cache de miniaturas**.
+Na pasta `Dados`, ao lado do programa: vão junto no OneDrive ou no pendrive e continuam lá depois de formatar o PC. Uma cópia fica no PC, então dá para baixar uma versão nova em qualquer pasta sem perder nada. As miniaturas e o registro de erros ficam em `%APPDATA%\VisualizadorSTL`. Se algo der errado, o arquivo `erros.log` dessa pasta ajuda a descobrir o motivo. As miniaturas podem ser apagadas em **Biblioteca → Limpar cache de miniaturas**.
 
 **O modelo aparece vermelho.**
 Ele está fora do volume de impressão. Ajuste o tamanho da sua impressora em **Aparência → Mesa da impressora** (o padrão é 220 × 220 × 250 mm).

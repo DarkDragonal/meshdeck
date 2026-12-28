@@ -1121,6 +1121,7 @@ import copy
 import shutil
 from collections import OrderedDict
 import hashlib
+import tempfile
 import threading
 import urllib.request
 import subprocess
@@ -1153,7 +1154,7 @@ MESA_PADRAO = (220.0, 220.0, 250.0)
 FORMATOS_EXPORTAR = {"stl": "STL (.stl)…", "3mf": "3MF (.3mf)…", "obj": "OBJ (.obj)…", "ply": "PLY (.ply)…"}   # mesa genérica (largura, profundidade, altura em mm)   # nome do programa (não se traduz)
 # as pastas de dados e as configurações continuam com o nome antigo "VisualizadorSTL"
 # para quem atualizar não perder o cache de miniaturas nem as preferências
-VERSAO = "1.11"
+VERSAO = "1.11.1"
 COR_DESTAQUE = "#00ae9b"
 CORES_EIXOS = ((0.95, 0.32, 0.32), (0.36, 0.86, 0.36), (0.38, 0.58, 1.0))
 COR_HOVER = (1.0, 0.85, 0.2)
@@ -1219,9 +1220,69 @@ def fatiadores_instalados():
     return [n for n in FATIADORES_NOMES if procurar_fatiador(n)]
 
 
+# ---- configurações: na pasta do programa ----
+# Ficam em "Dados", ao lado do MeshDeck.exe: vão junto no OneDrive ou no pendrive e continuam lá depois de formatar.
+# Um arquivo por usuário do Windows, para uma pasta compartilhada não misturar as pessoas. O Registro guarda uma cópia:
+# é dela que elas voltam quando a pessoa baixa uma versão nova em outra pasta.
+_ARQUIVO_CFG = None                                         # None: ainda não decidiu. "": só o Registro
+
+
+def _cfg_registro():
+    return QSettings("VisualizadorSTL", "VisualizadorSTL")
+
+
+def _copiar_cfg(de, para):
+    for k in de.allKeys():
+        para.setValue(k, de.value(k))
+    para.sync()
+
+
+def arquivo_cfg(pasta=None):
+    """O arquivo de configurações deste usuário, ou "" quando a pasta do programa não serve (loja, .zip aberto direto, sem permissão)."""
+    if pasta is None:
+        pasta = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+        if instalado_pela_loja():
+            return ""
+    try:
+        temp = os.path.normcase(os.path.realpath(tempfile.gettempdir()))
+        if os.path.normcase(os.path.realpath(pasta)).startswith(temp + os.sep):
+            return ""
+        dados = os.path.join(pasta, "Dados")
+        os.makedirs(dados, exist_ok=True)
+        teste = os.path.join(dados, f".teste-{os.getpid()}")
+        with open(teste, "w"):
+            pass
+        os.remove(teste)
+    except OSError:
+        return ""
+    usuario = re.sub(r'[\\/:*?"<>|\s]+', "_", os.environ.get("USERNAME") or os.environ.get("USER") or "").strip("._") or "config"
+    return os.path.join(dados, usuario + ".ini")
+
+
+def abrir_cfg():
+    global _ARQUIVO_CFG
+    if _ARQUIVO_CFG is None:
+        _ARQUIVO_CFG = arquivo_cfg()
+        if _ARQUIVO_CFG and not os.path.exists(_ARQUIVO_CFG):
+            velho = _cfg_registro()
+            if velho.allKeys():
+                novo = QSettings(_ARQUIVO_CFG, QSettings.IniFormat)
+                _copiar_cfg(velho, novo)
+                if novo.status() != QSettings.NoError:
+                    _ARQUIVO_CFG = ""
+    return QSettings(_ARQUIVO_CFG, QSettings.IniFormat) if _ARQUIVO_CFG else _cfg_registro()
+
+
+def guardar_copia_cfg(cfg):
+    """Ao fechar: a cópia no Registro."""
+    cfg.sync()
+    if _ARQUIVO_CFG:
+        _copiar_cfg(cfg, _cfg_registro())
+
+
 def ler_fatiador():
     """(nome, executável escolhido ou "")."""
-    c = QSettings("VisualizadorSTL", "VisualizadorSTL")
+    c = abrir_cfg()
     nome = str(c.value("fatiador_nome", "") or "")
     if not nome:
         instalados = fatiadores_instalados()
@@ -1230,7 +1291,7 @@ def ler_fatiador():
 
 
 def gravar_fatiador(nome, exe=""):
-    c = QSettings("VisualizadorSTL", "VisualizadorSTL")
+    c = abrir_cfg()
     c.setValue("fatiador_nome", nome)
     c.setValue("fatiador_exe", exe)
     c.sync()
@@ -7800,7 +7861,7 @@ class Janela(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.cfg = QSettings("VisualizadorSTL", "VisualizadorSTL")
+        self.cfg = abrir_cfg()
         self.cena = Cena()
         self._ocupado = False
         self._arquivo_mesa = None
@@ -9135,6 +9196,7 @@ class Janela(QMainWindow):
     def closeEvent(self, e):
         self.cfg.setValue("geometria", self.saveGeometry())
         self.biblioteca.salvar_estado()
+        guardar_copia_cfg(self.cfg)
         self.miniaturas.parar()
         super().closeEvent(e)
 
@@ -10306,7 +10368,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NOME)
     # idioma: o escolhido em Configurações, ou o do Windows na primeira vez
-    cfg = QSettings("VisualizadorSTL", "VisualizadorSTL")
+    cfg = abrir_cfg()
     codigo = str(cfg.value("idioma", "")) or idiomas.detectar(QLocale.system().name())
     idiomas.definir(codigo)
     QLocale.setDefault(QLocale(idiomas.LOCALES_QT[idiomas.atual()]))

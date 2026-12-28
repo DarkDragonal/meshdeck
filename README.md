@@ -99,7 +99,7 @@ In the program (`.exe` version), go to **Settings → System → Use as default 
 ## FAQ
 
 **Where are the settings and thumbnails stored?**
-In `%APPDATA%\VisualizadorSTL` (the old name is kept so updates keep your settings). If something goes wrong, the `erros.log` file in that folder helps find the cause. Thumbnails can be cleared in **Library → Clear thumbnail cache**.
+In the `Dados` folder, next to the program, so they go along on OneDrive or a USB drive and survive a Windows reinstall. A copy is kept on the PC, so you can download a new version to any folder without losing them. Thumbnails and the error log stay in `%APPDATA%\VisualizadorSTL`. If something goes wrong, the `erros.log` file in that folder helps find the cause. Thumbnails can be cleared in **Library → Clear thumbnail cache**.
 
 **The model shows up in red.**
 It is outside the build volume. Set your printer size in **Appearance → Printer plate** (default is 220 × 220 × 250 mm).
